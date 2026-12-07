@@ -1,0 +1,27 @@
+# Centralized Automation Dashboard registry.
+# See docs/centralized-dashboard-plan.md for the adapter and server design.
+
+[server]
+host = "127.0.0.1"
+port = 8787
+poll_interval_seconds = 5
+
+[[automations]]
+id = "auto-plan"
+name = "Auto-Plan (Jira)"
+description = "Fills empty Jira planning sections (Acceptance Criteria, Technical Implementation, Risk Assessment) via Claude."
+adapter = "auto_plan"
+home = "/Users/fil/.auto-plan"
+entrypoint = "/Users/fil/.auto-plan/run.sh"
+launchd_label = "com.fil.auto-plan"
+enabled = true
+
+# Add more automations below as adapters are implemented, e.g.:
+# [[automations]]
+# id = "auto-review"
+# name = "Auto-Review"
+# adapter = "auto_review"
+# home = "/Users/fil/.auto-review"
+# entrypoint = "/Users/fil/.auto-review/run.sh"
+# launchd_label = "com.fil.auto-review"
+# enabled = false
