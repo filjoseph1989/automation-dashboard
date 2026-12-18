@@ -30,7 +30,9 @@ const state = {
   renderToken: 0, // bumped on navigation so stale responses are dropped
   tickets: { status: "all", search: "", onlyCurrent: false },
   logs: { file: null, lines: 200, follow: true },
-  notice: null, // { text, error } from the last action; cleared on navigation
+  notice: null, // { text, error, results, link, key } from the last action; cleared on navigation
+  overview: null, // last overview of the open automation (the drawer reads its actions)
+  drawer: null, // { automationId, key, revision } while the drawer is open
   confirming: null, // { automationId, action, key, timer } while waiting for the second click
 };
 
@@ -153,15 +155,34 @@ async function runAction(automationId, action, button, payload = {}) {
       `/api/automations/${encodeURIComponent(automationId)}/actions/${encodeURIComponent(action)}`,
       { method: "POST", body: payload },
     );
-    state.notice = { text: result.message || `${action} done.`, error: false };
+    state.notice = {
+      text: result.message || `${action} done.`,
+      error: result.ok === false,
+      results: result.results,
+      link: safeUrl(result.jira_url),
+      key: payload.key,
+    };
   } catch (err) {
-    state.notice = { text: `${action} failed: ${err.message}`, error: true };
+    state.notice = { text: `${action} failed: ${err.message}`, error: true, key: payload.key };
   }
   await refreshFleet();
   await render();
+  if (state.drawer) await openDrawer(state.drawer.automationId, state.drawer.key, state.drawer.revision);
   // Row buttons sit far below the header; bring the result into view.
   const notice = document.querySelector("#view [role=status], #view [role=alert]");
   if (notice) notice.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+
+// The result of the last action: its message, plus per-section results and a
+// Jira link when the action returned them (push).
+function noticeEl(notice) {
+  return h("div", { class: "panel", role: notice.error ? "alert" : "status" },
+  h("div", { class: notice.error ? "error-text" : "muted" }, notice.text),
+  notice.results && h("table", { class: "kv" }, h("tbody", {},
+    Object.entries(notice.results).map(([section, result]) =>
+      h("tr", {}, h("th", {}, section),
+        h("td", { class: result.startsWith("failed") ? "error-text" : "" }, result))))),
+  notice.link && h("a", { href: notice.link, target: "_blank", rel: "noopener noreferrer" }, "Open in Jira ↗"));
 }
 
 // ----- Routing -------------------------------------------------------------
@@ -275,6 +296,7 @@ function fleetCard(a) {
 async function renderAutomation(route, token) {
   const overview = await api(`/api/automations/${encodeURIComponent(route.id)}/overview`);
   if (token !== state.renderToken) return;
+  state.overview = overview;
 
   const tabs = h("nav", { class: "tabs" },
     [["tickets", "Tickets"], ["logs", "Logs"], ["config", "Config"]].map(([tab, label]) =>
@@ -306,10 +328,7 @@ function automationHeader(o) {
       runButton(o),
       pauseButton(o),
     ),
-    state.notice && h("div", {
-      class: `panel ${state.notice.error ? "error-text" : "muted"}`,
-      role: state.notice.error ? "alert" : "status",
-    }, state.notice.text),
+    state.notice && noticeEl(state.notice),
     o.description && h("p", { class: "muted" }, o.description),
     h("div", { class: "stats" },
       STATUSES.map(([key, label]) =>
@@ -392,6 +411,42 @@ function replanButton(o, key) {
       runAction(o.id, "plan", button, { key });
     },
   }, armed ? "Confirm re-plan?" : "Re-plan");
+  return button;
+}
+
+// Pushes the latest draft to Jira (run.sh push KEY); only empty sections are
+// filled. Two clicks, like Run and Re-plan. Allowed while paused, as in
+// auto-plan. Row buttons keep their armed state in `state` because polling
+// re-renders the table; the drawer isn't re-rendered, so its button keeps the
+// armed state itself.
+function pushButton(o, key, { inDrawer = false } = {}) {
+  if (!(o.actions || []).includes("push")) return null;
+  const blockedReason = o.run_state === "running" ? "A cycle is running; try again when it finishes" : null;
+  let armed = !inDrawer && isArmed(o.id, "push", key);
+  let timer = null;
+
+  const label = () => (armed ? "Confirm push?" : "Push to Jira");
+  const button = h("button", {
+    type: "button",
+    class: "button",
+    disabled: Boolean(blockedReason),
+    title: blockedReason || `Write the latest draft into ${key}'s empty Jira sections`,
+    onClick: () => {
+      if (!armed) {
+        if (!inDrawer) {
+          armConfirmation(o.id, "push", key);
+          return;
+        }
+        armed = true;
+        button.textContent = label();
+        timer = setTimeout(() => { armed = false; button.textContent = label(); }, CONFIRM_SECONDS * 1000);
+        return;
+      }
+      clearTimeout(timer);
+      clearConfirmation();
+      runAction(o.id, "push", button, { key });
+    },
+  }, label());
   return button;
 }
 
@@ -486,6 +541,7 @@ function ticketTable(overview, rows) {
             class: "button",
             onClick: () => openDrawer(overview.id, item.key),
           }, item.has_draft ? "View draft" : "Details"),
+          item.status === "drafted" && item.has_draft && pushButton(overview, item.key),
           replanButton(overview, item.key),
         )),
       );
@@ -496,6 +552,7 @@ function ticketTable(overview, rows) {
 // ----- Ticket drawer -------------------------------------------------------
 
 async function openDrawer(automationId, key, revision) {
+  state.drawer = { automationId, key, revision };
   $("drawer-title").textContent = key;
   $("drawer-body").replaceChildren(h("p", { class: "muted" }, "Loading…"));
   $("drawer").hidden = false;
@@ -512,6 +569,7 @@ async function openDrawer(automationId, key, revision) {
 }
 
 function closeDrawer() {
+  state.drawer = null;
   $("drawer").hidden = true;
   $("drawer-backdrop").hidden = true;
 }
@@ -522,6 +580,7 @@ function drawerContent(automationId, item) {
   const out = draft.out || {};
   const url = safeUrl(item.jira_url);
   const nodes = [];
+  if (state.notice && state.notice.key === item.key) nodes.push(noticeEl(state.notice));
 
   nodes.push(h("p", {},
     url && h("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, "Open in Jira ↗"),
@@ -560,6 +619,14 @@ function drawerContent(automationId, item) {
     onChange: (e) => openDrawer(automationId, item.key, e.target.value),
   }, item.revisions.map((name, index) =>
     h("option", { value: name, selected: name === item.revision }, index === 0 ? `${name} (latest)` : name))));
+
+  // auto-plan always pushes the latest draft, so only offer Push while it is shown.
+  const overview = state.overview && state.overview.id === automationId ? state.overview : null;
+  if (overview && entry.status === "drafted") {
+    nodes.push(item.revision === item.revisions[0]
+      ? h("p", {}, pushButton(overview, item.key, { inDrawer: true }))
+      : h("p", { class: "muted" }, "Push always sends the latest draft. Select it to push."));
+  }
 
   if (out.root_cause) nodes.push(h("h3", {}, "Root cause"), h("pre", { class: "section-text" }, out.root_cause));
 
