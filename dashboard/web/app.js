@@ -31,7 +31,10 @@ const state = {
   tickets: { status: "all", search: "", onlyCurrent: false },
   logs: { file: null, lines: 200, follow: true },
   notice: null, // { text, error } from the last action; cleared on navigation
+  confirming: null, // { automationId, action, timer } while waiting for the second click
 };
+
+const CONFIRM_SECONDS = 5;
 
 // ----- DOM helpers ---------------------------------------------------------
 
@@ -297,6 +300,7 @@ function automationHeader(o) {
       launchdBadge(o.launchd),
       h("span", { class: "muted" }, "Last cycle ", timeEl(o.last_run)),
       h("span", { class: "spacer" }),
+      runButton(o),
       pauseButton(o),
     ),
     state.notice && h("div", {
@@ -310,6 +314,49 @@ function automationHeader(o) {
       stat(money(today.cost_usd), `Spend today · ${today.claude_runs ?? 0} Claude runs · ${today.cycles ?? 0} cycles`),
     ),
   );
+}
+
+// "Run Cycle Now" needs two clicks because a cycle can spend money on Claude:
+// the first click arms it ("Confirm run?") for CONFIRM_SECONDS, the second
+// runs it. A page-blocking confirm() dialog is deliberately avoided.
+function runButton(o) {
+  if (!(o.actions || []).includes("run")) return null;
+  const armed = state.confirming
+    && state.confirming.automationId === o.id
+    && state.confirming.action === "run";
+  const blockedReason = o.run_state === "paused" ? "Resume auto-plan to run a cycle"
+    : o.run_state === "running" ? "A cycle is already running"
+    : null;
+
+  const button = h("button", {
+    type: "button",
+    class: "button",
+    disabled: Boolean(blockedReason),
+    title: blockedReason || (armed
+      ? "Click again to start a cycle now"
+      : "Start one cycle now (may call Claude and cost money)"),
+    onClick: () => {
+      if (!armed) {
+        armConfirmation(o.id, "run");
+        return;
+      }
+      clearConfirmation();
+      runAction(o.id, "run", button);
+    },
+  }, armed ? "Confirm run?" : "Run Cycle Now");
+  return button;
+}
+
+function armConfirmation(automationId, action) {
+  clearConfirmation();
+  const timer = setTimeout(() => { state.confirming = null; render(); }, CONFIRM_SECONDS * 1000);
+  state.confirming = { automationId, action, timer };
+  render();
+}
+
+function clearConfirmation() {
+  if (state.confirming) clearTimeout(state.confirming.timer);
+  state.confirming = null;
 }
 
 // Shows "Pause" or "Resume" depending on the current state; hidden when the
@@ -581,7 +628,12 @@ async function poll() {
 $("drawer-close").addEventListener("click", closeDrawer);
 $("drawer-backdrop").addEventListener("click", closeDrawer);
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawer(); });
-window.addEventListener("hashchange", () => { state.notice = null; closeDrawer(); render(); });
+window.addEventListener("hashchange", () => {
+  state.notice = null;
+  clearConfirmation();
+  closeDrawer();
+  render();
+});
 
 (async () => {
   await refreshFleet();
