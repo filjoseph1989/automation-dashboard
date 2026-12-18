@@ -102,8 +102,12 @@ class AutomationAdapter(ABC):
         clamp ``lines`` with ``clamp_lines``.
         """
 
-    def get_item(self, item_id: str) -> JSON:
-        """Return rich detail for one item. Optional; adapters override it."""
+    def get_item(self, item_id: str, revision: str | None = None) -> JSON:
+        """Return rich detail for one item. Optional; adapters override it.
+
+        ``revision`` selects an older version of the item (e.g. a previous
+        draft file); ``None`` means the latest.
+        """
         raise NotFoundError(f"{self.config.name} does not expose item details.")
 
     @abstractmethod
