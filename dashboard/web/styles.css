@@ -71,6 +71,73 @@ code, pre, .mono { font-family: var(--mono); font-size: 12px; }
 .nav-link { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px; color: var(--text); }
 .nav-link:hover { background: var(--bg); text-decoration: none; }
 .nav-link.active { background: var(--bg); font-weight: 600; }
+
+/* Automations menu: initials tile, name with a muted second line, attention count. */
+#nav-automations { display: flex; flex-direction: column; gap: 4px; }
+.nav-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px;
+  border-radius: var(--radius);
+  color: var(--text);
+  border: 1px solid transparent;
+}
+.nav-item:hover { background: var(--bg); text-decoration: none; }
+.nav-item:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.nav-item.active { background: var(--bg); border-color: var(--border); }
+.nav-item.active::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--accent);
+}
+.nav-icon {
+  position: relative;
+  flex-shrink: 0;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: .02em;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+.nav-item.active .nav-icon { color: #fff; background: var(--accent); }
+.nav-icon .dot {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 10px;
+  height: 10px;
+  box-shadow: 0 0 0 2px var(--panel);
+}
+.nav-item:hover .nav-icon .dot, .nav-item.active .nav-icon .dot { box-shadow: 0 0 0 2px var(--bg); }
+.nav-text { display: flex; flex-direction: column; min-width: 0; flex: 1; line-height: 1.25; }
+.nav-title { font-weight: 600; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nav-sub { color: var(--muted); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nav-count {
+  flex-shrink: 0;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  font-size: 11px;
+  font-weight: 700;
+  color: #fff;
+  background: var(--red);
+}
+
 .sidebar-footer { margin-top: auto; padding: 8px; font-size: 12px; }
 
 .main { flex: 1; min-width: 0; padding: 24px 28px; display: flex; flex-direction: column; gap: 18px; }
