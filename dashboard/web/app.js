@@ -49,10 +49,11 @@ const PROFILES = [
       ["waiting_author", "Waiting on Author", "blue"],
       ["waiting_checks", "Waiting on GitHub", "blue"],
       ["seen", "Seen", "grey"],
+      ["closed", "Merged / Closed", "grey"],
     ],
     attention: ["needs_you", "error", "ready"],
-    currentLabel: "Only PRs active in the last 7 days",
-    notCurrentTitle: "No activity in the last 7 days",
+    currentLabel: "Only PRs still waiting on me",
+    notCurrentTitle: "Merged, closed or no longer waiting on you",
   },
   {
     kind: "watch",
@@ -497,7 +498,9 @@ function replanButton(o, key) {
 }
 
 // run.sh --pr OWNER/REPO#N --force
+// Hidden for merged or closed PRs: auto-review skips them anyway.
 function reviewButton(o, item) {
+  if (item.status === "closed") return null;
   return itemRunButton(o, "review", item.id, { id: item.id }, {
     label: "Review now",
     confirmLabel: "Confirm review?",
