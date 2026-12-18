@@ -33,6 +33,7 @@ const state = {
   notice: null, // { text, error, results, link, key } from the last action; cleared on navigation
   overview: null, // last overview of the open automation (the drawer reads its actions)
   drawer: null, // { automationId, key, revision } while the drawer is open
+  live: null, // { automationId, loading, data, error } from the last Refresh from Jira
   confirming: null, // { automationId, action, key, timer } while waiting for the second click
 };
 
@@ -507,16 +508,80 @@ function renderTicketsTab(overview, container) {
   }
 
   container.replaceChildren(
+    livePanel(overview),
     h("div", { class: "panel" },
       h("div", { class: "toolbar" },
         search,
         h("label", {}, onlyCurrent, "Only tickets still matching the JQL"),
+        refreshJiraButton(overview),
       ),
       chips,
       tableHolder,
     ),
   );
   update();
+}
+
+// ----- Live from Jira -------------------------------------------------------
+
+// Read-only preview of what the next cycle would see (run.sh list). No
+// confirmation: it doesn't call Claude or change anything.
+function refreshJiraButton(o) {
+  if (!(o.actions || []).includes("refresh-jira")) return null;
+  const loading = Boolean(state.live && state.live.automationId === o.id && state.live.loading);
+  return h("button", {
+    type: "button",
+    class: "button",
+    disabled: loading,
+    title: "Ask Jira which tickets match the JQL right now (read-only, no Claude)",
+    onClick: () => refreshFromJira(o.id),
+  }, loading ? "Checking Jira…" : "Refresh from Jira");
+}
+
+async function refreshFromJira(automationId) {
+  const previous = state.live && state.live.automationId === automationId ? state.live : {};
+  state.live = { ...previous, automationId, loading: true };
+  render();
+  try {
+    const data = await api(
+      `/api/automations/${encodeURIComponent(automationId)}/actions/refresh-jira`,
+      { method: "POST", body: {} },
+    );
+    state.live = { automationId, data };
+  } catch (err) {
+    state.live = { automationId, error: err.message };
+  }
+  render();
+}
+
+// Kept in `state`, so it survives auto-refresh until the next Refresh.
+function livePanel(o) {
+  const live = state.live && state.live.automationId === o.id ? state.live : null;
+  if (!live || (!live.data && !live.error)) return null;
+  if (live.error) return errorBox(live.error);
+
+  const { data } = live;
+  const jiraServer = o.config && o.config.jira_server;
+  const tickets = data.tickets || [];
+  return h("div", { class: "panel" },
+    h("div", { class: "toolbar" },
+      h("h2", {}, "Live from Jira"),
+      h("span", { class: "muted" }, data.message, " · checked ", timeEl(data.checked_at)),
+    ),
+    tickets.length
+      ? h("div", { class: "table-wrap" }, h("table", {},
+          h("thead", {}, h("tr", {}, ["Ticket", "auto-plan status", "To plan", "Summary"].map((t) => h("th", {}, t)))),
+          h("tbody", {}, tickets.map((t) => {
+            const url = jiraServer ? safeUrl(`${String(jiraServer).replace(/\/+$/, "")}/browse/${t.key}`) : null;
+            return h("tr", {},
+              h("td", {}, url ? h("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, t.key) : t.key),
+              h("td", {}, badge(STATUS_LABEL[t.status] || t.status, t.status)),
+              h("td", {}, t.to_plan.length ? t.to_plan.join(", ") : h("span", { class: "muted" }, "all filled")),
+              h("td", { class: "note" }, t.summary));
+          })),
+        ))
+      : h("div", { class: "empty" }, "No tickets match the JQL right now."),
+  );
 }
 
 function ticketTable(overview, rows) {
