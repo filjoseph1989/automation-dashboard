@@ -5,9 +5,10 @@ Reads ``config.toml``, ``state.json``, ``drafts/``, ``logs/``, ``PAUSE`` and
 reads ``env`` (which holds secrets).
 
 Actions: ``pause`` / ``resume`` create or remove the ``PAUSE`` file, the same
-switch auto-plan's README documents. ``run`` starts one cycle by running
-auto-plan's own ``run.sh`` in the background, so Jira and Claude are only ever
-called by auto-plan itself, with its own lock and secrets.
+switch auto-plan's README documents. ``run`` starts one cycle and ``plan``
+re-plans one ticket (``--ticket KEY --force``), both by running auto-plan's own
+``run.sh`` in the background, so Jira and Claude are only ever called by
+auto-plan itself, with its own lock and secrets.
 """
 
 from __future__ import annotations
@@ -62,7 +63,7 @@ CONFIG_WHITELIST = (
 
 NOTE_LENGTH = 160
 
-ACTIONS = ("pause", "resume", "run")
+ACTIONS = ("pause", "resume", "run", "plan")
 
 # Written by autoplan/claude.py: "claude attempt 1: success cost=$0.79 turns=20"
 _COST_LINE = re.compile(r" claude attempt \d+: \S+ cost=\$(?P<cost>\d+(?:\.\d+)?)")
@@ -195,6 +196,8 @@ class AutoPlanAdapter(AutomationAdapter):
             return self._resume()
         if action == "run":
             return self._run_cycle()
+        if action == "plan":
+            return self._replan(payload or {})
         raise InvalidRequestError(
             f"Unknown action {action!r}. Available: {', '.join(ACTIONS)}."
         )
@@ -227,27 +230,47 @@ class AutoPlanAdapter(AutomationAdapter):
         already running) are refused with 409 so the button never silently
         does nothing.
         """
-        if self.pause_file.exists():
-            raise ConflictError("auto-plan is paused. Resume it before running a cycle.")
         if self._load_config().get("weekdays_only") and dt.date.today().weekday() >= 5:
             raise ConflictError(
                 "weekdays_only is set in config.toml, so cycles don't run on weekends."
             )
-
-        with self._spawn_lock:
-            # lock/ only appears once the cycle has started up, so also check
-            # the process this dashboard started; that covers double clicks.
-            started_here = self._process is not None and self._process.poll() is None
-            if started_here or self.lock_dir.exists():
-                raise ConflictError("A cycle is already running.")
-            process = self._spawn([str(self.config.entrypoint)])
-            self._process = process
-
+        process = self._start_exclusive([str(self.config.entrypoint)])
         return self._action_result(
             "run",
             f"Cycle started (pid {process.pid}). It shows as running once it takes the lock; "
             "output goes to the daily log.",
         )
+
+    def _replan(self, payload: JSON) -> JSON:
+        """Re-plan one ticket: ``run.sh --ticket KEY --force``.
+
+        auto-plan plans that ticket even if it is unchanged or no longer in
+        the JQL, and ignores weekdays_only for single-ticket runs.
+        """
+        key = _validate_key(str(payload.get("key", "")))
+        process = self._start_exclusive([str(self.config.entrypoint), "--ticket", key, "--force"])
+        return self._action_result(
+            "plan",
+            f"Re-planning {key} (pid {process.pid}). Its status updates when the run finishes; "
+            "output goes to the daily log.",
+        )
+
+    def _start_exclusive(self, args: list[str]) -> subprocess.Popen[bytes]:
+        """Start a run unless auto-plan is paused or a run is already going.
+
+        auto-plan exits at once in both cases, so refusing with 409 here keeps
+        buttons from silently doing nothing.
+        """
+        if self.pause_file.exists():
+            raise ConflictError("auto-plan is paused. Resume it before starting a run.")
+        with self._spawn_lock:
+            # lock/ only appears once the run has started up, so also check
+            # the process this dashboard started; that covers double clicks.
+            started_here = self._process is not None and self._process.poll() is None
+            if started_here or self.lock_dir.exists():
+                raise ConflictError("A cycle is already running.")
+            self._process = self._spawn(args)
+            return self._process
 
     def _spawn(self, args: list[str]) -> subprocess.Popen[bytes]:
         """Start ``args`` in auto-plan's home, detached from the dashboard.
