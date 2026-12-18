@@ -7,8 +7,9 @@ reads ``env`` (which holds secrets).
 Actions: ``pause`` / ``resume`` create or remove the ``PAUSE`` file, the same
 switch auto-plan's README documents. ``run`` starts one cycle and ``plan``
 re-plans one ticket (``--ticket KEY --force``), both by running auto-plan's own
-``run.sh`` in the background, so Jira and Claude are only ever called by
-auto-plan itself, with its own lock and secrets.
+``run.sh`` in the background. ``push`` runs ``run.sh push KEY`` and waits for
+the per-section results. Jira and Claude are only ever called by auto-plan
+itself, with its own lock and secrets.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ import subprocess
 import threading
 import tomllib
 from collections import deque
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -63,7 +65,11 @@ CONFIG_WHITELIST = (
 
 NOTE_LENGTH = 160
 
-ACTIONS = ("pause", "resume", "run", "plan")
+ACTIONS = ("pause", "resume", "run", "plan", "push")
+
+# A push makes a few Jira calls; past this the dashboard stops waiting but
+# lets it finish, because killing it would leave auto-plan's lock/ behind.
+PUSH_TIMEOUT_SECONDS = 120
 
 # Written by autoplan/claude.py: "claude attempt 1: success cost=$0.79 turns=20"
 _COST_LINE = re.compile(r" claude attempt \d+: \S+ cost=\$(?P<cost>\d+(?:\.\d+)?)")
@@ -198,6 +204,8 @@ class AutoPlanAdapter(AutomationAdapter):
             return self._run_cycle()
         if action == "plan":
             return self._replan(payload or {})
+        if action == "push":
+            return self._push(payload or {})
         raise InvalidRequestError(
             f"Unknown action {action!r}. Available: {', '.join(ACTIONS)}."
         )
@@ -264,13 +272,80 @@ class AutoPlanAdapter(AutomationAdapter):
         if self.pause_file.exists():
             raise ConflictError("auto-plan is paused. Resume it before starting a run.")
         with self._spawn_lock:
-            # lock/ only appears once the run has started up, so also check
-            # the process this dashboard started; that covers double clicks.
-            started_here = self._process is not None and self._process.poll() is None
-            if started_here or self.lock_dir.exists():
-                raise ConflictError("A cycle is already running.")
+            self._ensure_idle()
             self._process = self._spawn(args)
             return self._process
+
+    def _push(self, payload: JSON) -> JSON:
+        """Push the latest draft to Jira: ``run.sh push KEY``.
+
+        auto-plan only fills sections that are still empty, so nothing is
+        overwritten. It takes auto-plan's lock but ignores PAUSE (pausing
+        only stops scheduled cycles), so a push is allowed while paused.
+        Unlike run/plan this waits for the result, to report each section.
+        """
+        key = _validate_key(str(payload.get("key", "")))
+        revisions = self._draft_revisions(key)
+        sections = _read_json(self.drafts_dir / revisions[0]).get("sections") if revisions else None
+        if not sections:
+            raise ConflictError(f"{key} has no draft with sections to push.")
+
+        with self._spawn_lock:
+            self._ensure_idle()
+            process = self._popen(
+                [str(self.config.entrypoint), "push", key],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            self._process = process
+
+        try:
+            output, _ = process.communicate(timeout=PUSH_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            threading.Thread(target=self._finish_in_background, args=(process, key), daemon=True).start()
+            return self._action_result(
+                "push",
+                f"The push of {key} is taking longer than {PUSH_TIMEOUT_SECONDS} s. It continues "
+                "in the background; its output will be in launchd.log.",
+                ok=False,
+            )
+
+        self._append_output(f"push {key}", output)
+        results = _parse_push_results(output, sections.keys())
+        if not results:
+            # No per-section lines: auto-plan refused or crashed before pushing.
+            last_line = output.strip().splitlines()[-1] if output.strip() else "no output"
+            raise AdapterError(f"Push of {key} failed: {last_line}")
+        ok = process.returncode == 0
+        return self._action_result(
+            "push",
+            f"Pushed {key} to Jira." if ok else f"Push of {key} finished with failures.",
+            ok=ok,
+            results=results,
+            jira_url=self._jira_url(self._load_config(), key),
+        )
+
+    def _finish_in_background(self, process: subprocess.Popen[str], key: str) -> None:
+        output, _ = process.communicate()
+        self._append_output(f"push {key} (finished after the dashboard stopped waiting)", output)
+
+    def _append_output(self, title: str, output: str) -> None:
+        """Keep a record of a command's output in logs/launchd.log."""
+        self.logs_dir.mkdir(exist_ok=True)
+        stamp = dt.datetime.now().isoformat(timespec="seconds")
+        with (self.logs_dir / "launchd.log").open("a", encoding="utf-8") as fh:
+            fh.write(f"{stamp} dashboard: {title}\n{output.rstrip()}\n")
+
+    def _ensure_idle(self) -> None:
+        """Raise 409 if a run is going. Call with ``_spawn_lock`` held.
+
+        lock/ only appears once a run has started up, so also check the
+        process this dashboard started; that covers double clicks.
+        """
+        started_here = self._process is not None and self._process.poll() is None
+        if started_here or self.lock_dir.exists():
+            raise ConflictError("A cycle is already running.")
 
     def _spawn(self, args: list[str]) -> subprocess.Popen[bytes]:
         """Start ``args`` in auto-plan's home, detached from the dashboard.
@@ -281,27 +356,27 @@ class AutoPlanAdapter(AutomationAdapter):
         - A daemon thread waits for the process so it doesn't linger as a zombie.
         """
         self.logs_dir.mkdir(exist_ok=True)
-        try:
-            with (self.logs_dir / "launchd.log").open("ab") as output:
-                process = subprocess.Popen(
-                    args,
-                    cwd=self.home,
-                    stdin=subprocess.DEVNULL,
-                    stdout=output,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
-        except OSError as exc:  # missing or non-executable entrypoint
-            raise AdapterError(f"Could not start {args[0]}: {exc.strerror}") from exc
+        with (self.logs_dir / "launchd.log").open("ab") as output:
+            process = self._popen(args, stdout=output, stderr=subprocess.STDOUT)
         threading.Thread(target=process.wait, daemon=True).start()
         return process
 
-    def _action_result(self, action: str, message: str) -> JSON:
+    def _popen(self, args: list[str], **kwargs: Any) -> subprocess.Popen:
+        """Start ``args`` in auto-plan's home in its own session."""
+        try:
+            return subprocess.Popen(
+                args, cwd=self.home, stdin=subprocess.DEVNULL, start_new_session=True, **kwargs
+            )
+        except OSError as exc:  # missing or non-executable entrypoint
+            raise AdapterError(f"Could not start {args[0]}: {exc.strerror}") from exc
+
+    def _action_result(self, action: str, message: str, ok: bool = True, **extra: Any) -> JSON:
         return {
             "action": action,
-            "ok": True,
+            "ok": ok,
             "message": message,
             "run_state": self._run_state(self._launchd()),
+            **extra,
         }
 
     # ----- Reading auto-plan's files --------------------------------------
@@ -431,6 +506,17 @@ def _note(entry: dict[str, Any]) -> str:
     if status in ("drafted", "pushed"):
         return str(entry.get("root_cause", ""))[:NOTE_LENGTH]
     return ""
+
+
+def _parse_push_results(output: str, headings: Iterable[str]) -> dict[str, str]:
+    """Read the "Heading: result" lines ``auto-plan.py push`` prints."""
+    wanted = set(headings)
+    results: dict[str, str] = {}
+    for line in output.splitlines():
+        heading, sep, result = line.partition(": ")
+        if sep and heading in wanted:
+            results[heading] = result.strip()
+    return results
 
 
 def _count_by_status(items: list[JSON]) -> dict[str, int]:
