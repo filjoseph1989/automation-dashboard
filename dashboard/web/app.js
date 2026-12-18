@@ -291,14 +291,32 @@ function renderNav(route) {
     link.classList.toggle("active", route.view === link.dataset.nav);
   }
   $("nav-automations").replaceChildren(
-    ...state.fleet.map((a) =>
-      h("a", {
-        class: `nav-link${route.view === "automation" && route.id === a.id ? " active" : ""}`,
-        href: automationHref(a.id),
-        title: a.run_state,
-      }, h("span", { class: `dot ${a.run_state}` }), a.name),
-    ),
+    ...state.fleet.map((a) => navItem(a, route.view === "automation" && route.id === a.id)),
   );
+}
+
+const RUN_STATE_LABEL = { idle: "Idle", running: "Running", paused: "Paused", error: "Error" };
+
+// One menu row: an initials tile with a status dot, the short name with its
+// context and state below ("Auto-Review" / "GitHub PRs · Idle"), and a count
+// of items needing attention.
+function navItem(a, active) {
+  // "Auto-Review (GitHub PRs)" → title "Auto-Review", context "GitHub PRs".
+  const [, title, context] = /^(.*?)\s*(?:\((.*)\))?$/.exec(a.name);
+  const initials = title.split(/[\s-]+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join("");
+  const stateLabel = RUN_STATE_LABEL[a.run_state] || a.run_state;
+  const attention = (a.attention_needed || 0) + (a.error ? 1 : 0);
+  return h("a", {
+    class: `nav-item${active ? " active" : ""}`,
+    href: automationHref(a.id),
+    title: `${a.name} · ${stateLabel}`,
+    "aria-current": active ? "page" : null,
+  },
+  h("span", { class: "nav-icon", "aria-hidden": "true" }, initials, h("span", { class: `dot ${a.run_state}` })),
+  h("span", { class: "nav-text" },
+    h("span", { class: "nav-title" }, title),
+    h("span", { class: "nav-sub" }, [context, stateLabel].filter(Boolean).join(" · "))),
+  attention > 0 && h("span", { class: "nav-count", title: `${attention} need attention` }, attention));
 }
 
 function renderRefreshStatus(error) {
