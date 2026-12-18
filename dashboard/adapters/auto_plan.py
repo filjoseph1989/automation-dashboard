@@ -5,7 +5,9 @@ Reads ``config.toml``, ``state.json``, ``drafts/``, ``logs/``, ``PAUSE`` and
 reads ``env`` (which holds secrets).
 
 Actions: ``pause`` / ``resume`` create or remove the ``PAUSE`` file, the same
-switch auto-plan's README documents.
+switch auto-plan's README documents. ``run`` starts one cycle by running
+auto-plan's own ``run.sh`` in the background, so Jira and Claude are only ever
+called by auto-plan itself, with its own lock and secrets.
 """
 
 from __future__ import annotations
@@ -13,6 +15,8 @@ from __future__ import annotations
 import datetime as dt
 import json
 import re
+import subprocess
+import threading
 import tomllib
 from collections import deque
 from pathlib import Path
@@ -23,12 +27,14 @@ from dashboard.adapters.base import (
     JSON,
     AdapterError,
     AutomationAdapter,
+    ConflictError,
     InvalidRequestError,
     NotFoundError,
     RunState,
     clamp_lines,
     resolve_within,
 )
+from dashboard.config import AutomationConfig
 from dashboard.launchd import get_launchd_status
 
 TICKET_KEY = re.compile(r"^[A-Z][A-Z0-9]+-\d+$")
@@ -56,7 +62,7 @@ CONFIG_WHITELIST = (
 
 NOTE_LENGTH = 160
 
-ACTIONS = ("pause", "resume")
+ACTIONS = ("pause", "resume", "run")
 
 # Written by autoplan/claude.py: "claude attempt 1: success cost=$0.79 turns=20"
 _COST_LINE = re.compile(r" claude attempt \d+: \S+ cost=\$(?P<cost>\d+(?:\.\d+)?)")
@@ -64,6 +70,13 @@ _CYCLE_LINE = re.compile(r" cycle done: ")
 
 
 class AutoPlanAdapter(AutomationAdapter):
+    def __init__(self, config: AutomationConfig) -> None:
+        super().__init__(config)
+        # The server handles requests on several threads; this lock makes
+        # "check nothing is running, then start" a single step.
+        self._spawn_lock = threading.Lock()
+        self._process: subprocess.Popen[bytes] | None = None
+
     @property
     def state_file(self) -> Path:
         return self.home / "state.json"
@@ -180,6 +193,8 @@ class AutoPlanAdapter(AutomationAdapter):
             return self._pause()
         if action == "resume":
             return self._resume()
+        if action == "run":
+            return self._run_cycle()
         raise InvalidRequestError(
             f"Unknown action {action!r}. Available: {', '.join(ACTIONS)}."
         )
@@ -202,6 +217,61 @@ class AutoPlanAdapter(AutomationAdapter):
         """Remove PAUSE so the next scheduled cycle runs."""
         self.pause_file.unlink(missing_ok=True)
         return self._action_result("resume", "Resumed. The next scheduled cycle will run.")
+
+    def _run_cycle(self) -> JSON:
+        """Start one cycle now by running auto-plan's own entry point.
+
+        The cycle runs in the background with auto-plan's own lock, env and
+        state handling; this never waits for it to finish. Requests that
+        auto-plan would ignore (paused, weekend with weekdays_only, a cycle
+        already running) are refused with 409 so the button never silently
+        does nothing.
+        """
+        if self.pause_file.exists():
+            raise ConflictError("auto-plan is paused. Resume it before running a cycle.")
+        if self._load_config().get("weekdays_only") and dt.date.today().weekday() >= 5:
+            raise ConflictError(
+                "weekdays_only is set in config.toml, so cycles don't run on weekends."
+            )
+
+        with self._spawn_lock:
+            # lock/ only appears once the cycle has started up, so also check
+            # the process this dashboard started; that covers double clicks.
+            started_here = self._process is not None and self._process.poll() is None
+            if started_here or self.lock_dir.exists():
+                raise ConflictError("A cycle is already running.")
+            process = self._spawn([str(self.config.entrypoint)])
+            self._process = process
+
+        return self._action_result(
+            "run",
+            f"Cycle started (pid {process.pid}). It shows as running once it takes the lock; "
+            "output goes to the daily log.",
+        )
+
+    def _spawn(self, args: list[str]) -> subprocess.Popen[bytes]:
+        """Start ``args`` in auto-plan's home, detached from the dashboard.
+
+        - ``start_new_session`` keeps Ctrl+C on the dashboard from killing it.
+        - stdout/stderr are appended to logs/launchd.log, where launchd sends
+          the same output, so crashes are visible in the Logs tab.
+        - A daemon thread waits for the process so it doesn't linger as a zombie.
+        """
+        self.logs_dir.mkdir(exist_ok=True)
+        try:
+            with (self.logs_dir / "launchd.log").open("ab") as output:
+                process = subprocess.Popen(
+                    args,
+                    cwd=self.home,
+                    stdin=subprocess.DEVNULL,
+                    stdout=output,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+        except OSError as exc:  # missing or non-executable entrypoint
+            raise AdapterError(f"Could not start {args[0]}: {exc.strerror}") from exc
+        threading.Thread(target=process.wait, daemon=True).start()
+        return process
 
     def _action_result(self, action: str, message: str) -> JSON:
         return {
