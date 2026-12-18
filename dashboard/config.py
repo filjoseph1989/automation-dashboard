@@ -18,6 +18,8 @@ DEFAULT_CONFIG_PATH = PROJECT_ROOT / "automations.toml"
 ALLOWED_HOSTS = frozenset({"127.0.0.1", "localhost"})
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
+MIN_PORT = 1024  # below this are well-known, privileged ports
+MAX_PORT = 65535  # TCP ports are 16-bit
 DEFAULT_POLL_INTERVAL_SECONDS = 5
 
 _ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]*$")
@@ -89,8 +91,10 @@ def _parse_server(table: dict[str, Any]) -> ServerConfig:
         )
 
     port = _get_int(table, "port", "server", default=DEFAULT_PORT)
-    if not 1024 <= port <= 65535:
-        raise ConfigError(f"server.port must be between 1024 and 65535 (got {port}).")
+    if not MIN_PORT <= port <= MAX_PORT:
+        raise ConfigError(
+            f"server.port must be between {MIN_PORT} and {MAX_PORT} (got {port})."
+        )
 
     poll = _get_int(
         table, "poll_interval_seconds", "server", default=DEFAULT_POLL_INTERVAL_SECONDS
