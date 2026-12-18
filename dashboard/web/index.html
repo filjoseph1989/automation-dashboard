@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Automation Dashboard</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div class="layout">
+    <nav class="sidebar" aria-label="Automations">
+      <div class="brand">Automations</div>
+      <a class="nav-link" href="#/" data-nav="overview">Overview</a>
+      <div class="nav-heading">Registered</div>
+      <div id="nav-automations"></div>
+      <div class="sidebar-footer">
+        <span id="refresh-status" class="muted"></span>
+      </div>
+    </nav>
+
+    <main id="view" class="main" aria-live="polite">
+      <p class="muted">Loading…</p>
+    </main>
+  </div>
+
+  <aside id="drawer" class="drawer" hidden aria-label="Item detail">
+    <div class="drawer-header">
+      <h2 id="drawer-title"></h2>
+      <button type="button" id="drawer-close" class="button" aria-label="Close">✕</button>
+    </div>
+    <div id="drawer-body" class="drawer-body"></div>
+  </aside>
+  <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+</body>
+</html>
