@@ -31,7 +31,7 @@ const state = {
   tickets: { status: "all", search: "", onlyCurrent: false },
   logs: { file: null, lines: 200, follow: true },
   notice: null, // { text, error } from the last action; cleared on navigation
-  confirming: null, // { automationId, action, timer } while waiting for the second click
+  confirming: null, // { automationId, action, key, timer } while waiting for the second click
 };
 
 const CONFIRM_SECONDS = 5;
@@ -146,12 +146,12 @@ async function api(path, { method = "GET", body } = {}) {
 }
 
 // Runs an action, shows its message under the page header, then refreshes.
-async function runAction(automationId, action, button) {
+async function runAction(automationId, action, button, payload = {}) {
   button.disabled = true;
   try {
     const result = await api(
       `/api/automations/${encodeURIComponent(automationId)}/actions/${encodeURIComponent(action)}`,
-      { method: "POST", body: {} },
+      { method: "POST", body: payload },
     );
     state.notice = { text: result.message || `${action} done.`, error: false };
   } catch (err) {
@@ -159,6 +159,9 @@ async function runAction(automationId, action, button) {
   }
   await refreshFleet();
   await render();
+  // Row buttons sit far below the header; bring the result into view.
+  const notice = document.querySelector("#view [role=status], #view [role=alert]");
+  if (notice) notice.scrollIntoView({ block: "nearest", behavior: "smooth" });
 }
 
 // ----- Routing -------------------------------------------------------------
@@ -321,12 +324,8 @@ function automationHeader(o) {
 // runs it. A page-blocking confirm() dialog is deliberately avoided.
 function runButton(o) {
   if (!(o.actions || []).includes("run")) return null;
-  const armed = state.confirming
-    && state.confirming.automationId === o.id
-    && state.confirming.action === "run";
-  const blockedReason = o.run_state === "paused" ? "Resume auto-plan to run a cycle"
-    : o.run_state === "running" ? "A cycle is already running"
-    : null;
+  const armed = isArmed(o.id, "run");
+  const blockedReason = runBlockedReason(o);
 
   const button = h("button", {
     type: "button",
@@ -347,16 +346,53 @@ function runButton(o) {
   return button;
 }
 
-function armConfirmation(automationId, action) {
+// Why a cycle or re-plan can't start right now, or null if it can.
+function runBlockedReason(o) {
+  if (o.run_state === "paused") return "Resume the automation first";
+  if (o.run_state === "running") return "A cycle is already running";
+  return null;
+}
+
+function isArmed(automationId, action, key = null) {
+  const c = state.confirming;
+  return Boolean(c && c.automationId === automationId && c.action === action && c.key === key);
+}
+
+function armConfirmation(automationId, action, key = null) {
   clearConfirmation();
   const timer = setTimeout(() => { state.confirming = null; render(); }, CONFIRM_SECONDS * 1000);
-  state.confirming = { automationId, action, timer };
+  state.confirming = { automationId, action, key, timer };
   render();
 }
 
 function clearConfirmation() {
   if (state.confirming) clearTimeout(state.confirming.timer);
   state.confirming = null;
+}
+
+// Re-plans one ticket (run.sh --ticket KEY --force). Same two-click
+// confirmation as Run Cycle Now, armed for one ticket at a time.
+function replanButton(o, key) {
+  if (!(o.actions || []).includes("plan")) return null;
+  const armed = isArmed(o.id, "plan", key);
+  const blockedReason = runBlockedReason(o);
+  const button = h("button", {
+    type: "button",
+    class: "button",
+    disabled: Boolean(blockedReason),
+    title: blockedReason || (armed
+      ? `Click again to re-plan ${key}`
+      : `Plan ${key} again, even if unchanged (may call Claude and cost money)`),
+    onClick: () => {
+      if (!armed) {
+        armConfirmation(o.id, "plan", key);
+        return;
+      }
+      clearConfirmation();
+      runAction(o.id, "plan", button, { key });
+    },
+  }, armed ? "Confirm re-plan?" : "Re-plan");
+  return button;
 }
 
 // Shows "Pause" or "Resume" depending on the current state; hidden when the
@@ -412,7 +448,7 @@ function renderTicketsTab(overview, container) {
     const rows = pool.filter((i) =>
       (filters.status === "all" || i.status === filters.status) &&
       (!query || [i.key, i.summary, i.note].some((v) => (v || "").toLowerCase().includes(query))));
-    tableHolder.replaceChildren(ticketTable(overview.id, rows));
+    tableHolder.replaceChildren(ticketTable(overview, rows));
   }
 
   container.replaceChildren(
@@ -428,7 +464,7 @@ function renderTicketsTab(overview, container) {
   update();
 }
 
-function ticketTable(automationId, rows) {
+function ticketTable(overview, rows) {
   if (!rows.length) return h("div", { class: "empty" }, "No tickets match.");
   return h("table", {},
     h("thead", {}, h("tr", {},
@@ -444,11 +480,14 @@ function ticketTable(automationId, rows) {
         h("td", { class: "note" }, item.note || ""),
         h("td", {}, item.attempts ?? 0),
         h("td", { class: "nowrap" }, timeEl(item.last_run)),
-        h("td", {}, h("button", {
-          type: "button",
-          class: "button",
-          onClick: () => openDrawer(automationId, item.key),
-        }, item.has_draft ? "View draft" : "Details")),
+        h("td", {}, h("div", { class: "card-actions" },
+          h("button", {
+            type: "button",
+            class: "button",
+            onClick: () => openDrawer(overview.id, item.key),
+          }, item.has_draft ? "View draft" : "Details"),
+          replanButton(overview, item.key),
+        )),
       );
     })),
   );
