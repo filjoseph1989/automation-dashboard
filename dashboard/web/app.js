@@ -12,12 +12,16 @@
 "use strict";
 
 // Each kind of automation has its own words, statuses, table and drawer.
-// Statuses are [key, label, badge colour], in the adapter's order.
+// Statuses are [key, label, badge colour], in the adapter's order. Tables and
+// drawers are function declarations further down (hoisted, so usable here).
 const PROFILES = [
   {
     kind: "tickets",
-    noun: "ticket",
     nouns: "tickets",
+    tab: "Tickets",
+    searchHint: "Search key, summary, note…",
+    table: ticketTable,
+    drawer: ticketDrawer,
     statuses: [
       ["error", "Errors", "red"],
       ["unclear", "Too Unclear", "amber"],
@@ -32,8 +36,11 @@ const PROFILES = [
   },
   {
     kind: "prs",
-    noun: "PR",
     nouns: "PRs",
+    tab: "PRs",
+    searchHint: "Search repo, number, note…",
+    table: prTable,
+    drawer: prDrawer,
     statuses: [
       ["needs_you", "Needs You", "red"],
       ["error", "Errors", "red"],
@@ -46,6 +53,25 @@ const PROFILES = [
     attention: ["needs_you", "error", "ready"],
     currentLabel: "Only PRs active in the last 7 days",
     notCurrentTitle: "No activity in the last 7 days",
+  },
+  {
+    kind: "watch",
+    nouns: "tickets or PRs",
+    tab: "Tickets & PRs",
+    searchHint: "Search key, title, note…",
+    table: watchTable,
+    drawer: watchDrawer,
+    statuses: [
+      ["pr_needs_you", "PR Needs You", "red"],
+      ["pr_open", "PR Open", "blue"],
+      ["in_progress", "In Progress", "amber"],
+      ["to_do", "To Do", "grey"],
+      ["done", "Done", "green"],
+    ],
+    attention: ["pr_needs_you"],
+    // Everything in the snapshot is current, so there is no "only current" filter.
+    currentLabel: null,
+    notCurrentTitle: "",
   },
 ];
 
@@ -61,8 +87,6 @@ function statusBadge(profile, status) {
   const found = profile.statuses.find(([key]) => key === status);
   return found ? badge(found[1], found[2]) : badge(status);
 }
-
-const capitalize = (text) => text.charAt(0).toUpperCase() + text.slice(1);
 
 const LOG_LINE_OPTIONS = [100, 200, 500, 1000];
 const DEFAULT_POLL_SECONDS = 5;
@@ -331,7 +355,7 @@ function fleetCard(a) {
           h("dt", {}, "Status"), h("dd", {}, badge(a.run_state, a.run_state), " ", a.mode && badge(a.mode, a.mode)),
           h("dt", {}, "Schedule"), h("dd", {}, launchdText(a.launchd)),
           h("dt", {}, "Last run"), h("dd", {}, timeEl(a.last_run)),
-          h("dt", {}, capitalize(profile.nouns)), h("dd", {}, countText),
+          h("dt", {}, profile.tab), h("dd", {}, countText),
           h("dt", {}, "Attention"), h("dd", { class: a.attention_needed ? "error-text" : "" }, a.attention_needed ?? 0),
           h("dt", {}, "Spend today"), h("dd", {}, money(a.today_cost_usd)),
         ),
@@ -348,7 +372,7 @@ async function renderAutomation(route, token) {
   const profile = profileFor(overview);
 
   const tabs = h("nav", { class: "tabs" },
-    [["tickets", capitalize(profile.nouns)], ["logs", "Logs"], ["config", "Config"]].map(([tab, label]) =>
+    [["tickets", profile.tab], ["logs", "Logs"], ["config", "Config"]].map(([tab, label]) =>
       h("a", { class: `tab${route.tab === tab ? " active" : ""}`, href: automationHref(route.id, tab) }, label)),
   );
 
@@ -547,7 +571,7 @@ function renderItemsTab(overview, profile, container) {
   const chips = h("div", { class: "toolbar" });
   const search = h("input", {
     type: "search",
-    placeholder: profile.kind === "prs" ? "Search repo, number, note…" : "Search key, summary, note…",
+    placeholder: profile.searchHint,
     value: filters.search,
     "aria-label": `Search ${profile.nouns}`,
     onInput: (e) => { filters.search = e.target.value; update(); },
@@ -559,7 +583,7 @@ function renderItemsTab(overview, profile, container) {
   });
 
   function update() {
-    const pool = filters.onlyCurrent ? items.filter((i) => i.current) : items;
+    const pool = filters.onlyCurrent && profile.currentLabel ? items.filter((i) => i.current) : items;
     chips.replaceChildren(
       ...[["all", "All"], ...profile.statuses].map(([key, label]) => {
         const n = key === "all" ? pool.length : pool.filter((i) => i.status === key).length;
@@ -575,17 +599,18 @@ function renderItemsTab(overview, profile, container) {
       (filters.status === "all" || i.status === filters.status) &&
       (!query || [i.key, i.summary, i.note].some((v) => (v || "").toLowerCase().includes(query))));
     tableHolder.replaceChildren(rows.length
-      ? (profile.kind === "prs" ? prTable : ticketTable)(overview, profile, rows)
+      ? profile.table(overview, profile, rows)
       : h("div", { class: "empty" }, `No ${profile.nouns} match.`));
   }
 
   // replaceChildren() would insert a missing live panel as the text "null".
   container.replaceChildren(...[
+    sourceErrors(overview),
     livePanel(overview),
     h("div", { class: "panel" },
       h("div", { class: "toolbar" },
         search,
-        h("label", {}, onlyCurrent, profile.currentLabel),
+        profile.currentLabel && h("label", {}, onlyCurrent, profile.currentLabel),
         refreshJiraButton(overview),
       ),
       chips,
@@ -593,6 +618,16 @@ function renderItemsTab(overview, profile, container) {
     ),
   ].filter(Boolean));
   update();
+}
+
+// Sources the automation couldn't reach in its last cycle (auto-status keeps
+// the previous snapshot then, so the list below may be out of date).
+function sourceErrors(o) {
+  const entries = Object.entries(o.errors || {});
+  if (!entries.length) return null;
+  return h("div", { class: "panel", role: "alert" },
+    entries.map(([source, message]) => h("div", { class: "error-text" },
+      `${source} couldn't be reached in the last cycle; showing the previous snapshot. ${message}`)));
 }
 
 // ----- Live from Jira -------------------------------------------------------
@@ -711,6 +746,30 @@ function prTable(overview, profile, rows) {
   );
 }
 
+// auto-status: my Jira tickets and my own PRs, from its last snapshot.
+function watchTable(overview, profile, rows) {
+  return h("table", {},
+    h("thead", {}, h("tr", {},
+      ["Ticket / PR", "Status", "Note", "Updated", ""].map((t) => h("th", {}, t)))),
+    h("tbody", {}, rows.map((item) => {
+      const url = safeUrl(item.url);
+      return h("tr", {},
+        h("td", {},
+          url ? h("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, item.key) : item.key,
+          item.summary && h("span", { class: "ticket-summary" }, item.summary)),
+        h("td", {}, statusBadge(profile, item.status)),
+        h("td", { class: "note" }, item.note || ""),
+        h("td", { class: "nowrap" }, timeEl(item.last_run)),
+        h("td", {}, h("button", {
+          type: "button",
+          class: "button",
+          onClick: () => openDrawer(overview.id, item.id),
+        }, "Details")),
+      );
+    })),
+  );
+}
+
 // ----- Item drawer ---------------------------------------------------------
 
 async function openDrawer(automationId, itemId, revision) {
@@ -727,9 +786,7 @@ async function openDrawer(automationId, itemId, revision) {
     const item = await api(
       `/api/automations/${encodeURIComponent(automationId)}/items/${encodeURIComponent(itemId)}${query}`);
     $("drawer-title").textContent = item.key;
-    const nodes = profile.kind === "prs"
-      ? prDrawer(overview, profile, item)
-      : ticketDrawer(automationId, profile, item);
+    const nodes = profile.drawer(overview, profile, item);
     if (state.notice && state.notice.itemId === itemId) nodes.unshift(noticeEl(state.notice));
     $("drawer-body").replaceChildren(...nodes);
   } catch (err) {
@@ -759,7 +816,7 @@ function kvTable(rows) {
     : null;
 }
 
-function ticketDrawer(automationId, profile, item) {
+function ticketDrawer(overview, profile, item) {
   const entry = item.entry || {};
   const draft = item.draft || {};
   const out = draft.out || {};
@@ -797,7 +854,6 @@ function ticketDrawer(automationId, profile, item) {
   nodes.push(h("h3", {}, "Draft revision"), revisionSelect(item));
 
   // auto-plan always pushes the latest draft, so only offer Push while it is shown.
-  const overview = state.overview && state.overview.id === automationId ? state.overview : null;
   if (overview && entry.status === "drafted") {
     nodes.push(item.revision === item.revisions[0]
       ? h("p", {}, pushButton(overview, item.key, { inDrawer: true }))
@@ -898,6 +954,56 @@ function prDrawer(overview, profile, item) {
 
   if (draft.approve && typeof draft.approve === "object") {
     nodes.push(h("h3", {}, "Approval"), h("pre", { class: "section-text" }, withoutMarkers(draft.approve.body)));
+  }
+  return nodes;
+}
+
+function watchDrawer(overview, profile, item) {
+  const entry = item.entry || {};
+  const url = safeUrl(entry.url);
+  const row = overview && (overview.items || []).find((i) => i.id === item.id);
+  const nodes = [h("p", {},
+    url && h("a", { href: url, target: "_blank", rel: "noopener noreferrer" },
+      item.kind === "pr" ? "Open on GitHub ↗" : "Open in Jira ↗"),
+    h("div", {}, entry.summary || entry.title || ""))];
+
+  if (item.kind === "pr") {
+    nodes.push(kvTable([
+      ["Status", row && statusBadge(profile, row.status)],
+      ["Flags", row && row.note],
+      ["Draft", entry.draft ? "yes" : null],
+      ["Review decision", entry.review_decision],
+      ["Checks", entry.checks],
+      ["Mergeable", entry.mergeable],
+      ["Open threads", entry.unresolved],
+      ["Jira ticket", entry.jira],
+      ["Updated", entry.updated && timeEl(entry.updated)],
+    ]));
+    const reviews = Array.isArray(entry.reviews) ? entry.reviews : [];
+    if (reviews.length) {
+      nodes.push(h("h3", {}, `Reviews (${reviews.length})`), h("table", { class: "kv" }, h("tbody", {},
+        reviews.map((r) => {
+          const link = safeUrl(r.url);
+          return h("tr", {},
+            h("th", {}, r.author || "someone"),
+            h("td", {}, link ? h("a", { href: link, target: "_blank", rel: "noopener noreferrer" }, r.state) : r.state,
+              " · ", timeEl(r.at)));
+        }))));
+    }
+    return nodes;
+  }
+
+  const comment = entry.last_comment && typeof entry.last_comment === "object" ? entry.last_comment : null;
+  nodes.push(kvTable([
+    ["Status", row && statusBadge(profile, row.status)],
+    ["Jira status", entry.status],
+    ["Priority", entry.priority],
+    ["Updated", entry.updated && timeEl(entry.updated)],
+  ]));
+  if (comment) {
+    nodes.push(h("h3", {}, "Last comment"),
+      h("p", { class: "muted" }, comment.author || "someone", " · ", timeEl(comment.created)),
+      h("pre", { class: "section-text" }, comment.text || ""));
   }
   return nodes;
 }
