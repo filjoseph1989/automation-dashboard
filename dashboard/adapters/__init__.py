@@ -12,12 +12,14 @@ from __future__ import annotations
 
 from dashboard.adapters.auto_plan import AutoPlanAdapter
 from dashboard.adapters.auto_review import AutoReviewAdapter
+from dashboard.adapters.auto_status import AutoStatusAdapter
 from dashboard.adapters.base import AutomationAdapter
 from dashboard.config import ConfigError, DashboardConfig
 
 ADAPTERS: dict[str, type[AutomationAdapter]] = {
     "auto_plan": AutoPlanAdapter,
     "auto_review": AutoReviewAdapter,
+    "auto_status": AutoStatusAdapter,
 }
 
 
