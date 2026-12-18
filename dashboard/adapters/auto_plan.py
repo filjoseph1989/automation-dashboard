@@ -1,8 +1,11 @@
 """Adapter for ~/.auto-plan, the Jira ticket-planning automation.
 
-Phase 1 is read-only: it reads ``config.toml``, ``state.json``, ``drafts/``,
-``logs/``, ``PAUSE`` and ``lock/`` from the automation's home and never calls
-Jira or Claude. It never reads ``env`` (which holds secrets).
+Reads ``config.toml``, ``state.json``, ``drafts/``, ``logs/``, ``PAUSE`` and
+``lock/`` from the automation's home without calling Jira or Claude. It never
+reads ``env`` (which holds secrets).
+
+Actions: ``pause`` / ``resume`` create or remove the ``PAUSE`` file, the same
+switch auto-plan's README documents.
 """
 
 from __future__ import annotations
@@ -53,6 +56,8 @@ CONFIG_WHITELIST = (
 
 NOTE_LENGTH = 160
 
+ACTIONS = ("pause", "resume")
+
 # Written by autoplan/claude.py: "claude attempt 1: success cost=$0.79 turns=20"
 _COST_LINE = re.compile(r" claude attempt \d+: \S+ cost=\$(?P<cost>\d+(?:\.\d+)?)")
 _CYCLE_LINE = re.compile(r" cycle done: ")
@@ -70,6 +75,14 @@ class AutoPlanAdapter(AutomationAdapter):
     @property
     def logs_dir(self) -> Path:
         return self.home / "logs"
+
+    @property
+    def pause_file(self) -> Path:
+        return self.home / "PAUSE"
+
+    @property
+    def lock_dir(self) -> Path:
+        return self.home / "lock"
 
     # ----- AutomationAdapter contract -------------------------------------
 
@@ -110,7 +123,7 @@ class AutoPlanAdapter(AutomationAdapter):
             "counts": _count_by_status([i for i in items if i["current"]]),
             "today": self._today_stats(),
             "items": items,
-            "actions": [],  # Pause/Run/Push/Re-plan arrive in Phase 2.
+            "actions": list(ACTIONS),
         }
 
     def list_logs(self) -> list[str]:
@@ -163,9 +176,40 @@ class AutoPlanAdapter(AutomationAdapter):
         return detail
 
     def run_action(self, action: str, payload: JSON | None = None) -> JSON:
+        if action == "pause":
+            return self._pause()
+        if action == "resume":
+            return self._resume()
         raise InvalidRequestError(
-            f"Action {action!r} is not available yet; the dashboard is read-only in Phase 1."
+            f"Unknown action {action!r}. Available: {', '.join(ACTIONS)}."
         )
+
+    # ----- Actions ---------------------------------------------------------
+
+    def _pause(self) -> JSON:
+        """Create PAUSE, exactly like ``touch ~/.auto-plan/PAUSE``.
+
+        auto-plan checks PAUSE only when a cycle starts, so a cycle that is
+        already running finishes normally.
+        """
+        self.pause_file.touch(exist_ok=True)
+        message = "Paused. No new cycles will start until resumed."
+        if self.lock_dir.exists():
+            message += " The cycle that is running now will finish first."
+        return self._action_result("pause", message)
+
+    def _resume(self) -> JSON:
+        """Remove PAUSE so the next scheduled cycle runs."""
+        self.pause_file.unlink(missing_ok=True)
+        return self._action_result("resume", "Resumed. The next scheduled cycle will run.")
+
+    def _action_result(self, action: str, message: str) -> JSON:
+        return {
+            "action": action,
+            "ok": True,
+            "message": message,
+            "run_state": self._run_state(self._launchd()),
+        }
 
     # ----- Reading auto-plan's files --------------------------------------
 
@@ -191,9 +235,9 @@ class AutoPlanAdapter(AutomationAdapter):
 
     def _run_state(self, launchd: JSON | None) -> RunState:
         # Same precedence as autoplan/report.py: PAUSE wins over a held lock.
-        if (self.home / "PAUSE").exists():
+        if self.pause_file.exists():
             return RunState.PAUSED
-        if (self.home / "lock").exists():
+        if self.lock_dir.exists():
             return RunState.RUNNING
         if launchd and launchd["last_exit_code"] not in (None, 0):
             return RunState.ERROR
