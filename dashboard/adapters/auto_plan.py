@@ -8,7 +8,8 @@ Actions: ``pause`` / ``resume`` create or remove the ``PAUSE`` file, the same
 switch auto-plan's README documents. ``run`` starts one cycle and ``plan``
 re-plans one ticket (``--ticket KEY --force``), both by running auto-plan's own
 ``run.sh`` in the background. ``push`` runs ``run.sh push KEY`` and waits for
-the per-section results. Jira and Claude are only ever called by auto-plan
+the per-section results. ``refresh-jira`` runs the read-only ``run.sh list`` to
+show which tickets match the JQL right now. Jira and Claude are only ever called by auto-plan
 itself, with its own lock and secrets.
 """
 
@@ -16,7 +17,9 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import re
+import signal
 import subprocess
 import threading
 import tomllib
@@ -65,11 +68,19 @@ CONFIG_WHITELIST = (
 
 NOTE_LENGTH = 160
 
-ACTIONS = ("pause", "resume", "run", "plan", "push")
+ACTIONS = ("pause", "resume", "run", "plan", "push", "refresh-jira")
 
 # A push makes a few Jira calls; past this the dashboard stops waiting but
 # lets it finish, because killing it would leave auto-plan's lock/ behind.
 PUSH_TIMEOUT_SECONDS = 120
+
+# `run.sh list` is read-only and takes no lock, so it is safe to stop at this limit.
+LIST_TIMEOUT_SECONDS = 120
+
+# One ticket in `auto-plan.py list` output, followed by an indented summary line:
+#   GEEK-123  [new]  to plan: Acceptance Criteria, Risk Assessment
+#       [VCP-1] Summary text
+_LIST_LINE = re.compile(r"^(?P<key>[A-Z][A-Z0-9]+-\d+)  \[(?P<status>[^\]]+)\]  (?P<what>.*)$")
 
 # Written by autoplan/claude.py: "claude attempt 1: success cost=$0.79 turns=20"
 _COST_LINE = re.compile(r" claude attempt \d+: \S+ cost=\$(?P<cost>\d+(?:\.\d+)?)")
@@ -206,6 +217,8 @@ class AutoPlanAdapter(AutomationAdapter):
             return self._replan(payload or {})
         if action == "push":
             return self._push(payload or {})
+        if action == "refresh-jira":
+            return self._refresh_jira()
         raise InvalidRequestError(
             f"Unknown action {action!r}. Available: {', '.join(ACTIONS)}."
         )
@@ -324,6 +337,41 @@ class AutoPlanAdapter(AutomationAdapter):
             ok=ok,
             results=results,
             jira_url=self._jira_url(self._load_config(), key),
+        )
+
+    def _refresh_jira(self) -> JSON:
+        """Preview what the next cycle would see: ``run.sh list``.
+
+        Read-only: it searches Jira with the JQL and checks which sections are
+        empty, without calling Claude or changing Jira or state.json. It takes
+        no lock, so it is allowed while paused or while a cycle runs.
+        """
+        process = self._popen(
+            [str(self.config.entrypoint), "list"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        try:
+            output, _ = process.communicate(timeout=LIST_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            # Kill the whole session (run.sh and anything it started): a child
+            # left alive would hold the output pipe open and keep us waiting.
+            os.killpg(process.pid, signal.SIGKILL)
+            process.communicate()
+            raise AdapterError(
+                f"Jira didn't answer within {LIST_TIMEOUT_SECONDS} s. Try again later."
+            ) from None
+
+        if process.returncode != 0:
+            last_line = output.strip().splitlines()[-1] if output.strip() else "no output"
+            raise AdapterError(f"Refresh from Jira failed: {last_line}")
+        tickets = _parse_list_output(output)
+        return self._action_result(
+            "refresh-jira",
+            f"{len(tickets)} ticket(s) match the JQL in Jira right now.",
+            tickets=tickets,
+            checked_at=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
         )
 
     def _finish_in_background(self, process: subprocess.Popen[str], key: str) -> None:
@@ -506,6 +554,24 @@ def _note(entry: dict[str, Any]) -> str:
     if status in ("drafted", "pushed"):
         return str(entry.get("root_cause", ""))[:NOTE_LENGTH]
     return ""
+
+
+def _parse_list_output(output: str) -> list[JSON]:
+    """Read the tickets ``auto-plan.py list`` prints (see ``_LIST_LINE``)."""
+    tickets: list[JSON] = []
+    for line in output.splitlines():
+        if match := _LIST_LINE.match(line):
+            what = match["what"]
+            to_plan = what.removeprefix("to plan: ").split(", ") if what.startswith("to plan: ") else []
+            tickets.append({
+                "key": match["key"],
+                "status": match["status"],
+                "to_plan": to_plan,
+                "summary": "",
+            })
+        elif tickets and line.startswith("    ") and not tickets[-1]["summary"]:
+            tickets[-1]["summary"] = line.strip()
+    return tickets
 
 
 def _parse_push_results(output: str, headings: Iterable[str]) -> dict[str, str]:
