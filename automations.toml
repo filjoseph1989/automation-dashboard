@@ -26,5 +26,15 @@ entrypoint = "/Users/fil/.auto-review/run.sh"
 launchd_label = "com.fil.auto-review"
 enabled = true
 
+[[automations]]
+id = "auto-status"
+name = "Auto-Status (Jira & my PRs)"
+description = "Watches my Jira tickets and my own GitHub PRs and sends a macOS notification when something changes. Read-only: never writes to Jira or GitHub, no Claude."
+adapter = "auto_status"
+home = "/Users/fil/.auto-status"
+entrypoint = "/Users/fil/.auto-status/run.sh"
+launchd_label = "com.fil.auto-status"
+enabled = true
+
 # To add another automation: write an adapter in dashboard/adapters/,
 # register it in dashboard/adapters/__init__.py, then add an entry here.
