@@ -16,12 +16,15 @@ entrypoint = "/Users/fil/.auto-plan/run.sh"
 launchd_label = "com.fil.auto-plan"
 enabled = true
 
-# Add more automations below as adapters are implemented, e.g.:
-# [[automations]]
-# id = "auto-review"
-# name = "Auto-Review"
-# adapter = "auto_review"
-# home = "/Users/fil/.auto-review"
-# entrypoint = "/Users/fil/.auto-review/run.sh"
-# launchd_label = "com.fil.auto-review"
-# enabled = false
+[[automations]]
+id = "auto-review"
+name = "Auto-Review (GitHub PRs)"
+description = "Reviews GitHub PRs waiting on me with Claude, posts inline findings, re-checks them after the author responds and approves once everything is addressed."
+adapter = "auto_review"
+home = "/Users/fil/.auto-review"
+entrypoint = "/Users/fil/.auto-review/run.sh"
+launchd_label = "com.fil.auto-review"
+enabled = true
+
+# To add another automation: write an adapter in dashboard/adapters/,
+# register it in dashboard/adapters/__init__.py, then add an entry here.
