@@ -1,25 +1,69 @@
-// Automation dashboard UI (Phase 1: read-only).
+// Automation dashboard UI.
 //
 // Security: every piece of data from the API (ticket summaries, notes, log
-// lines, draft sections) is inserted with textContent via h(); this file
-// never uses innerHTML. Links are only rendered for http(s) URLs.
+// lines, draft sections, review comments) is inserted with textContent via
+// h(); this file never uses innerHTML. Links are only rendered for http(s) URLs.
 //
 // Routes (hash-based):
 //   #/                    fleet overview
-//   #/a/<id>              automation view, Tickets tab
+//   #/a/<id>              automation view, items tab (Tickets or PRs)
 //   #/a/<id>/logs         Logs tab
 //   #/a/<id>/config       Config tab
 "use strict";
 
-const STATUSES = [
-  ["error", "Errors"],
-  ["unclear", "Too Unclear"],
-  ["drafted", "Draft Ready"],
-  ["pushed", "Pushed to Jira"],
-  ["filled", "Already Filled"],
-  ["queued", "Queued"],
+// Each kind of automation has its own words, statuses, table and drawer.
+// Statuses are [key, label, badge colour], in the adapter's order.
+const PROFILES = [
+  {
+    kind: "tickets",
+    noun: "ticket",
+    nouns: "tickets",
+    statuses: [
+      ["error", "Errors", "red"],
+      ["unclear", "Too Unclear", "amber"],
+      ["drafted", "Draft Ready", "amber"],
+      ["pushed", "Pushed to Jira", "green"],
+      ["filled", "Already Filled", "grey"],
+      ["queued", "Queued", "blue"],
+    ],
+    attention: ["error"],
+    currentLabel: "Only tickets still matching the JQL",
+    notCurrentTitle: "No longer matches the JQL",
+  },
+  {
+    kind: "prs",
+    noun: "PR",
+    nouns: "PRs",
+    statuses: [
+      ["needs_you", "Needs You", "red"],
+      ["error", "Errors", "red"],
+      ["approved", "Approved", "green"],
+      ["ready", "Ready to Approve", "amber"],
+      ["waiting_author", "Waiting on Author", "blue"],
+      ["waiting_checks", "Waiting on GitHub", "blue"],
+      ["seen", "Seen", "grey"],
+    ],
+    attention: ["needs_you", "error", "ready"],
+    currentLabel: "Only PRs active in the last 7 days",
+    notCurrentTitle: "No activity in the last 7 days",
+  },
 ];
-const STATUS_LABEL = Object.fromEntries(STATUSES);
+
+// Every summary and overview has `counts` keyed by its statuses, so the
+// profile is the one that knows all of them; no extra field from the server.
+function profileFor(o) {
+  const keys = Object.keys((o && o.counts) || {});
+  return PROFILES.find((p) => keys.length && keys.every((k) => p.statuses.some(([s]) => s === k)))
+    || PROFILES[0];
+}
+
+function statusBadge(profile, status) {
+  const found = profile.statuses.find(([key]) => key === status);
+  return found ? badge(found[1], found[2]) : badge(status);
+}
+
+const capitalize = (text) => text.charAt(0).toUpperCase() + text.slice(1);
+
 const LOG_LINE_OPTIONS = [100, 200, 500, 1000];
 const DEFAULT_POLL_SECONDS = 5;
 
@@ -30,9 +74,9 @@ const state = {
   renderToken: 0, // bumped on navigation so stale responses are dropped
   tickets: { status: "all", search: "", onlyCurrent: false },
   logs: { file: null, lines: 200, follow: true },
-  notice: null, // { text, error, results, link, key } from the last action; cleared on navigation
+  notice: null, // { text, error, results, link, itemId } from the last action; cleared on navigation
   overview: null, // last overview of the open automation (the drawer reads its actions)
-  drawer: null, // { automationId, key, revision } while the drawer is open
+  drawer: null, // { automationId, itemId, revision } while the drawer is open
   live: null, // { automationId, loading, data, error } from the last Refresh from Jira
   confirming: null, // { automationId, action, key, timer } while waiting for the second click
 };
@@ -149,8 +193,10 @@ async function api(path, { method = "GET", body } = {}) {
 }
 
 // Runs an action, shows its message under the page header, then refreshes.
+// Ticket actions send { key }, PR actions { id }; either names the item.
 async function runAction(automationId, action, button, payload = {}) {
   button.disabled = true;
+  const itemId = payload.key ?? payload.id;
   try {
     const result = await api(
       `/api/automations/${encodeURIComponent(automationId)}/actions/${encodeURIComponent(action)}`,
@@ -161,14 +207,14 @@ async function runAction(automationId, action, button, payload = {}) {
       error: result.ok === false,
       results: result.results,
       link: safeUrl(result.jira_url),
-      key: payload.key,
+      itemId,
     };
   } catch (err) {
-    state.notice = { text: `${action} failed: ${err.message}`, error: true, key: payload.key };
+    state.notice = { text: `${action} failed: ${err.message}`, error: true, itemId };
   }
   await refreshFleet();
   await render();
-  if (state.drawer) await openDrawer(state.drawer.automationId, state.drawer.key, state.drawer.revision);
+  if (state.drawer) await openDrawer(state.drawer.automationId, state.drawer.itemId, state.drawer.revision);
   // Row buttons sit far below the header; bring the result into view.
   const notice = document.querySelector("#view [role=status], #view [role=alert]");
   if (notice) notice.scrollIntoView({ block: "nearest", behavior: "smooth" });
@@ -266,11 +312,12 @@ function renderOverview() {
 }
 
 function fleetCard(a) {
+  const profile = profileFor(a);
   const counts = a.counts || {};
-  const countText = STATUSES
+  const countText = profile.statuses
     .filter(([key]) => counts[key])
     .map(([key, label]) => `${counts[key]} ${label.toLowerCase()}`)
-    .join(" · ") || "no current tickets";
+    .join(" · ") || `no current ${profile.nouns}`;
 
   return h("div", { class: "panel card" },
     h("div", { class: "card-title" },
@@ -284,7 +331,7 @@ function fleetCard(a) {
           h("dt", {}, "Status"), h("dd", {}, badge(a.run_state, a.run_state), " ", a.mode && badge(a.mode, a.mode)),
           h("dt", {}, "Schedule"), h("dd", {}, launchdText(a.launchd)),
           h("dt", {}, "Last run"), h("dd", {}, timeEl(a.last_run)),
-          h("dt", {}, "Tickets"), h("dd", {}, countText),
+          h("dt", {}, capitalize(profile.nouns)), h("dd", {}, countText),
           h("dt", {}, "Attention"), h("dd", { class: a.attention_needed ? "error-text" : "" }, a.attention_needed ?? 0),
           h("dt", {}, "Spend today"), h("dd", {}, money(a.today_cost_usd)),
         ),
@@ -298,9 +345,10 @@ async function renderAutomation(route, token) {
   const overview = await api(`/api/automations/${encodeURIComponent(route.id)}/overview`);
   if (token !== state.renderToken) return;
   state.overview = overview;
+  const profile = profileFor(overview);
 
   const tabs = h("nav", { class: "tabs" },
-    [["tickets", "Tickets"], ["logs", "Logs"], ["config", "Config"]].map(([tab, label]) =>
+    [["tickets", capitalize(profile.nouns)], ["logs", "Logs"], ["config", "Config"]].map(([tab, label]) =>
       h("a", { class: `tab${route.tab === tab ? " active" : ""}`, href: automationHref(route.id, tab) }, label)),
   );
 
@@ -309,10 +357,11 @@ async function renderAutomation(route, token) {
 
   if (route.tab === "logs") await renderLogsTab(route.id, content, token);
   else if (route.tab === "config") renderConfigTab(overview, content);
-  else renderTicketsTab(overview, content);
+  else renderItemsTab(overview, profile, content);
 }
 
 function automationHeader(o) {
+  const profile = profileFor(o);
   const today = o.today || {};
   const counts = o.counts || {};
   const stat = (value, label, cls = "") =>
@@ -332,8 +381,8 @@ function automationHeader(o) {
     state.notice && noticeEl(state.notice),
     o.description && h("p", { class: "muted" }, o.description),
     h("div", { class: "stats" },
-      STATUSES.map(([key, label]) =>
-        stat(counts[key] ?? 0, label, key === "error" && counts[key] ? "attention" : "")),
+      profile.statuses.map(([key, label]) =>
+        stat(counts[key] ?? 0, label, profile.attention.includes(key) && counts[key] ? "attention" : "")),
       stat(money(today.cost_usd), `Spend today · ${today.claude_runs ?? 0} Claude runs · ${today.cycles ?? 0} cycles`),
     ),
   );
@@ -390,29 +439,46 @@ function clearConfirmation() {
   state.confirming = null;
 }
 
-// Re-plans one ticket (run.sh --ticket KEY --force). Same two-click
-// confirmation as Run Cycle Now, armed for one ticket at a time.
-function replanButton(o, key) {
-  if (!(o.actions || []).includes("plan")) return null;
-  const armed = isArmed(o.id, "plan", key);
+// Starts a background run for one item, with the same two-click confirmation
+// as Run Cycle Now, armed for one item at a time. Used for Re-plan (a ticket)
+// and Review now (a PR).
+function itemRunButton(o, action, itemId, payload, { label, confirmLabel, title }) {
+  if (!(o.actions || []).includes(action)) return null;
+  const armed = isArmed(o.id, action, itemId);
   const blockedReason = runBlockedReason(o);
   const button = h("button", {
     type: "button",
     class: "button",
     disabled: Boolean(blockedReason),
-    title: blockedReason || (armed
-      ? `Click again to re-plan ${key}`
-      : `Plan ${key} again, even if unchanged (may call Claude and cost money)`),
+    title: blockedReason || (armed ? "Click again to confirm" : title),
     onClick: () => {
       if (!armed) {
-        armConfirmation(o.id, "plan", key);
+        armConfirmation(o.id, action, itemId);
         return;
       }
       clearConfirmation();
-      runAction(o.id, "plan", button, { key });
+      runAction(o.id, action, button, payload);
     },
-  }, armed ? "Confirm re-plan?" : "Re-plan");
+  }, armed ? confirmLabel : label);
   return button;
+}
+
+// run.sh --ticket KEY --force
+function replanButton(o, key) {
+  return itemRunButton(o, "plan", key, { key }, {
+    label: "Re-plan",
+    confirmLabel: "Confirm re-plan?",
+    title: `Plan ${key} again, even if unchanged (may call Claude and cost money)`,
+  });
+}
+
+// run.sh --pr OWNER/REPO#N --force
+function reviewButton(o, item) {
+  return itemRunButton(o, "review", item.id, { id: item.id }, {
+    label: "Review now",
+    confirmLabel: "Confirm review?",
+    title: `Review ${item.key} now, even if unchanged (calls Claude; in live mode it posts to GitHub)`,
+  });
 }
 
 // Pushes the latest draft to Jira (run.sh push KEY); only empty sections are
@@ -467,19 +533,23 @@ function pauseButton(o) {
   return button;
 }
 
-// ----- Tickets tab ---------------------------------------------------------
+// ----- Items tab (Tickets or PRs) -------------------------------------------
 
-function renderTicketsTab(overview, container) {
+function renderItemsTab(overview, profile, container) {
   const items = overview.items || [];
   const filters = state.tickets;
+  // Filters are shared between automations; drop a status this one doesn't have.
+  if (filters.status !== "all" && !profile.statuses.some(([key]) => key === filters.status)) {
+    filters.status = "all";
+  }
   const tableHolder = h("div", { class: "table-wrap" });
 
   const chips = h("div", { class: "toolbar" });
   const search = h("input", {
     type: "search",
-    placeholder: "Search key, summary, note…",
+    placeholder: profile.kind === "prs" ? "Search repo, number, note…" : "Search key, summary, note…",
     value: filters.search,
-    "aria-label": "Search tickets",
+    "aria-label": `Search ${profile.nouns}`,
     onInput: (e) => { filters.search = e.target.value; update(); },
   });
   const onlyCurrent = h("input", {
@@ -491,7 +561,7 @@ function renderTicketsTab(overview, container) {
   function update() {
     const pool = filters.onlyCurrent ? items.filter((i) => i.current) : items;
     chips.replaceChildren(
-      ...[["all", "All"], ...STATUSES].map(([key, label]) => {
+      ...[["all", "All"], ...profile.statuses].map(([key, label]) => {
         const n = key === "all" ? pool.length : pool.filter((i) => i.status === key).length;
         return h("button", {
           type: "button",
@@ -504,21 +574,24 @@ function renderTicketsTab(overview, container) {
     const rows = pool.filter((i) =>
       (filters.status === "all" || i.status === filters.status) &&
       (!query || [i.key, i.summary, i.note].some((v) => (v || "").toLowerCase().includes(query))));
-    tableHolder.replaceChildren(ticketTable(overview, rows));
+    tableHolder.replaceChildren(rows.length
+      ? (profile.kind === "prs" ? prTable : ticketTable)(overview, profile, rows)
+      : h("div", { class: "empty" }, `No ${profile.nouns} match.`));
   }
 
-  container.replaceChildren(
+  // replaceChildren() would insert a missing live panel as the text "null".
+  container.replaceChildren(...[
     livePanel(overview),
     h("div", { class: "panel" },
       h("div", { class: "toolbar" },
         search,
-        h("label", {}, onlyCurrent, "Only tickets still matching the JQL"),
+        h("label", {}, onlyCurrent, profile.currentLabel),
         refreshJiraButton(overview),
       ),
       chips,
       tableHolder,
     ),
-  );
+  ].filter(Boolean));
   update();
 }
 
@@ -575,7 +648,7 @@ function livePanel(o) {
             const url = jiraServer ? safeUrl(`${String(jiraServer).replace(/\/+$/, "")}/browse/${t.key}`) : null;
             return h("tr", {},
               h("td", {}, url ? h("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, t.key) : t.key),
-              h("td", {}, badge(STATUS_LABEL[t.status] || t.status, t.status)),
+              h("td", {}, statusBadge(profileFor(o), t.status)),
               h("td", {}, t.to_plan.length ? t.to_plan.join(", ") : h("span", { class: "muted" }, "all filled")),
               h("td", { class: "note" }, t.summary));
           })),
@@ -584,18 +657,17 @@ function livePanel(o) {
   );
 }
 
-function ticketTable(overview, rows) {
-  if (!rows.length) return h("div", { class: "empty" }, "No tickets match.");
+function ticketTable(overview, profile, rows) {
   return h("table", {},
     h("thead", {}, h("tr", {},
       ["Ticket", "Status", "Risk", "Note", "Attempts", "Last run", ""].map((t) => h("th", {}, t)))),
     h("tbody", {}, rows.map((item) => {
       const url = safeUrl(item.jira_url);
-      return h("tr", { class: item.current ? "" : "not-current", title: item.current ? "" : "No longer matches the JQL" },
+      return h("tr", { class: item.current ? "" : "not-current", title: item.current ? "" : profile.notCurrentTitle },
         h("td", {},
           url ? h("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, item.key) : item.key,
           item.summary && h("span", { class: "ticket-summary" }, item.summary)),
-        h("td", {}, badge(STATUS_LABEL[item.status] || item.status, item.status)),
+        h("td", {}, statusBadge(profile, item.status)),
         h("td", {}, item.risk || "—"),
         h("td", { class: "note" }, item.note || ""),
         h("td", {}, item.attempts ?? 0),
@@ -614,20 +686,52 @@ function ticketTable(overview, rows) {
   );
 }
 
-// ----- Ticket drawer -------------------------------------------------------
+function prTable(overview, profile, rows) {
+  return h("table", {},
+    h("thead", {}, h("tr", {},
+      ["Pull request", "Status", "Round", "Note", "Last activity", ""].map((t) => h("th", {}, t)))),
+    h("tbody", {}, rows.map((item) => {
+      const url = safeUrl(item.url);
+      return h("tr", { class: item.current ? "" : "not-current", title: item.current ? "" : profile.notCurrentTitle },
+        h("td", {}, url ? h("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, item.key) : item.key),
+        h("td", {}, statusBadge(profile, item.status)),
+        h("td", {}, item.round ?? "—"),
+        h("td", { class: "note" }, item.note || ""),
+        h("td", { class: "nowrap" }, timeEl(item.last_run)),
+        h("td", {}, h("div", { class: "card-actions" },
+          h("button", {
+            type: "button",
+            class: "button",
+            onClick: () => openDrawer(overview.id, item.id),
+          }, item.has_draft ? "View draft" : "Details"),
+          reviewButton(overview, item),
+        )),
+      );
+    })),
+  );
+}
 
-async function openDrawer(automationId, key, revision) {
-  state.drawer = { automationId, key, revision };
-  $("drawer-title").textContent = key;
+// ----- Item drawer ---------------------------------------------------------
+
+async function openDrawer(automationId, itemId, revision) {
+  state.drawer = { automationId, itemId, revision };
+  $("drawer-title").textContent = itemId;
   $("drawer-body").replaceChildren(h("p", { class: "muted" }, "Loading…"));
   $("drawer").hidden = false;
   $("drawer-backdrop").hidden = false;
 
+  const overview = state.overview && state.overview.id === automationId ? state.overview : null;
+  const profile = profileFor(overview);
   const query = revision ? `?revision=${encodeURIComponent(revision)}` : "";
   try {
     const item = await api(
-      `/api/automations/${encodeURIComponent(automationId)}/items/${encodeURIComponent(key)}${query}`);
-    $("drawer-body").replaceChildren(...drawerContent(automationId, item));
+      `/api/automations/${encodeURIComponent(automationId)}/items/${encodeURIComponent(itemId)}${query}`);
+    $("drawer-title").textContent = item.key;
+    const nodes = profile.kind === "prs"
+      ? prDrawer(overview, profile, item)
+      : ticketDrawer(automationId, profile, item);
+    if (state.notice && state.notice.itemId === itemId) nodes.unshift(noticeEl(state.notice));
+    $("drawer-body").replaceChildren(...nodes);
   } catch (err) {
     $("drawer-body").replaceChildren(errorBox(err.message));
   }
@@ -639,31 +743,42 @@ function closeDrawer() {
   $("drawer-backdrop").hidden = true;
 }
 
-function drawerContent(automationId, item) {
+// Shared by both drawers: pick another draft revision.
+function revisionSelect(item) {
+  return h("select", {
+    "aria-label": "Draft revision",
+    onChange: (e) => openDrawer(state.drawer.automationId, state.drawer.itemId, e.target.value),
+  }, item.revisions.map((name, index) =>
+    h("option", { value: name, selected: name === item.revision }, index === 0 ? `${name} (latest)` : name)));
+}
+
+function kvTable(rows) {
+  const shown = rows.filter(([, value]) => value != null && value !== false && value !== "");
+  return shown.length
+    ? h("table", { class: "kv" }, h("tbody", {}, shown.map(([k, v]) => h("tr", {}, h("th", {}, k), h("td", {}, v)))))
+    : null;
+}
+
+function ticketDrawer(automationId, profile, item) {
   const entry = item.entry || {};
   const draft = item.draft || {};
   const out = draft.out || {};
   const url = safeUrl(item.jira_url);
   const nodes = [];
-  if (state.notice && state.notice.key === item.key) nodes.push(noticeEl(state.notice));
 
   nodes.push(h("p", {},
     url && h("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, "Open in Jira ↗"),
     entry.summary && h("div", {}, entry.summary)));
 
-  const meta = [
-    ["Status", entry.status && badge(STATUS_LABEL[entry.status] || entry.status, entry.status)],
+  nodes.push(kvTable([
+    ["Status", entry.status && statusBadge(profile, entry.status)],
     ["Risk", entry.risk_total],
     ["Attempts", entry.attempts],
     ["Last run", entry.last_run && timeEl(entry.last_run)],
     ["Version", out.version && `VCP V${out.version}`],
     ["Sections targeted", Array.isArray(draft.empty) && draft.empty.join(", ")],
     ["Signature", entry.signature && h("code", {}, entry.signature)],
-  ].filter(([, value]) => value != null && value !== false && value !== "");
-  if (meta.length) {
-    nodes.push(h("table", { class: "kv" }, h("tbody", {},
-      meta.map(([k, v]) => h("tr", {}, h("th", {}, k), h("td", {}, v))))));
-  }
+  ]));
 
   if (entry.error) nodes.push(h("h3", {}, "Error"), h("pre", { class: "section-text error-text" }, entry.error));
   if (entry.reason || out.reason) nodes.push(h("h3", {}, "Why it is unclear"), h("pre", { class: "section-text" }, entry.reason || out.reason));
@@ -679,11 +794,7 @@ function drawerContent(automationId, item) {
     return nodes;
   }
 
-  nodes.push(h("h3", {}, "Draft revision"), h("select", {
-    "aria-label": "Draft revision",
-    onChange: (e) => openDrawer(automationId, item.key, e.target.value),
-  }, item.revisions.map((name, index) =>
-    h("option", { value: name, selected: name === item.revision }, index === 0 ? `${name} (latest)` : name))));
+  nodes.push(h("h3", {}, "Draft revision"), revisionSelect(item));
 
   // auto-plan always pushes the latest draft, so only offer Push while it is shown.
   const overview = state.overview && state.overview.id === automationId ? state.overview : null;
@@ -708,6 +819,85 @@ function drawerContent(automationId, item) {
 
   for (const [title, text] of Object.entries(draft.sections || {})) {
     nodes.push(h("h3", {}, title), h("pre", { class: "section-text" }, text));
+  }
+  return nodes;
+}
+
+const SEVERITY_COLOUR = { "must-fix": "red", "should-fix": "amber" };
+const VERDICT_COLOUR = { addressed: "green", pushback_accepted: "green", not_addressed: "amber", needs_human: "red" };
+
+// Review bodies end with a hidden marker (<!-- auto-review sha=… -->); GitHub
+// doesn't show it, so neither does the drawer.
+const withoutMarkers = (text) => String(text || "").replace(/<!--[\s\S]*?-->/g, "").trim();
+
+function prDrawer(overview, profile, item) {
+  const entry = item.entry || {};
+  const draft = item.draft || {};
+  const url = safeUrl(item.url);
+  const row = overview && (overview.items || []).find((i) => i.id === item.id);
+  const nodes = [];
+
+  nodes.push(h("p", {}, url && h("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, "Open on GitHub ↗")));
+  nodes.push(kvTable([
+    ["Status", row && statusBadge(profile, row.status)],
+    ["Note", row && row.note],
+    ["Round", entry.round],
+    ["Last run", entry.last_run && timeEl(entry.last_run)],
+    ["Signature", entry.signature && h("code", {}, entry.signature)],
+  ]));
+
+  if (!item.revisions || !item.revisions.length) {
+    nodes.push(h("p", { class: "muted" }, "No draft saved for this PR."));
+    return nodes;
+  }
+
+  nodes.push(h("h3", {}, "Draft revision"), revisionSelect(item));
+  nodes.push(kvTable([
+    ["Pass", draft.action],
+    ["Mode", draft.mode && badge(draft.mode, draft.mode)],
+  ]));
+  if (draft.notes) nodes.push(h("h3", {}, "Notes"), h("pre", { class: "section-text" }, draft.notes));
+
+  const findings = Array.isArray(draft.findings) ? draft.findings : [];
+  if (findings.length) {
+    nodes.push(h("h3", {}, `Findings (${findings.length})`));
+    for (const f of findings) {
+      nodes.push(
+        h("p", {},
+          badge(f.severity || "note", SEVERITY_COLOUR[f.severity] || "grey"), " ",
+          h("strong", {}, f.title || ""), " ",
+          f.path && h("code", {}, f.line ? `${f.path}:${f.line}` : f.path),
+          f.pre_existing && h("span", { class: "muted" }, " (pre-existing)")),
+        h("pre", { class: "section-text" }, f.body || ""));
+    }
+  }
+
+  const verdicts = Array.isArray(draft.verdicts) ? draft.verdicts : [];
+  if (verdicts.length) {
+    nodes.push(h("h3", {}, "Open threads"), h("table", { class: "kv" }, h("tbody", {},
+      verdicts.map((v) => h("tr", {},
+        h("th", {}, v.thread || ""),
+        h("td", {}, badge((v.verdict || "").replace(/_/g, " "), VERDICT_COLOUR[v.verdict] || "grey"),
+          v.reply && h("div", {}, v.reply)))))));
+  }
+
+  const replies = Array.isArray(draft.replies) ? draft.replies : [];
+  if (replies.length) {
+    nodes.push(h("h3", {}, `Thread replies (${replies.length})`),
+      ...replies.map((r) => h("pre", { class: "section-text" }, r.body || "")));
+  }
+
+  const review = draft.review && typeof draft.review === "object" ? draft.review : null;
+  if (review) {
+    nodes.push(h("h3", {}, "Review"), h("pre", { class: "section-text" }, withoutMarkers(review.body)));
+    for (const c of Array.isArray(review.comments) ? review.comments : []) {
+      nodes.push(h("p", {}, h("code", {}, c.line ? `${c.path}:${c.line}` : c.path || "")),
+        h("pre", { class: "section-text" }, c.body || ""));
+    }
+  }
+
+  if (draft.approve && typeof draft.approve === "object") {
+    nodes.push(h("h3", {}, "Approval"), h("pre", { class: "section-text" }, withoutMarkers(draft.approve.body)));
   }
   return nodes;
 }
