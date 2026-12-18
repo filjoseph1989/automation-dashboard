@@ -30,6 +30,7 @@ const state = {
   renderToken: 0, // bumped on navigation so stale responses are dropped
   tickets: { status: "all", search: "", onlyCurrent: false },
   logs: { file: null, lines: 200, follow: true },
+  notice: null, // { text, error } from the last action; cleared on navigation
 };
 
 // ----- DOM helpers ---------------------------------------------------------
@@ -119,18 +120,42 @@ function formatValue(value) {
 
 // ----- API -----------------------------------------------------------------
 
-async function api(path) {
-  const response = await fetch(path, { headers: { Accept: "application/json" } });
-  let body = null;
+// GET by default; pass { method: "POST", body } to run an action. The browser
+// adds the Origin header the server requires on POST.
+async function api(path, { method = "GET", body } = {}) {
+  const response = await fetch(path, {
+    method,
+    headers: body === undefined
+      ? { Accept: "application/json" }
+      : { Accept: "application/json", "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  let data = null;
   try {
-    body = await response.json();
+    data = await response.json();
   } catch {
     // Non-JSON response; handled below.
   }
   if (!response.ok) {
-    throw new Error((body && body.error) || `${response.status} ${response.statusText}`);
+    throw new Error((data && data.error) || `${response.status} ${response.statusText}`);
   }
-  return body;
+  return data;
+}
+
+// Runs an action, shows its message under the page header, then refreshes.
+async function runAction(automationId, action, button) {
+  button.disabled = true;
+  try {
+    const result = await api(
+      `/api/automations/${encodeURIComponent(automationId)}/actions/${encodeURIComponent(action)}`,
+      { method: "POST", body: {} },
+    );
+    state.notice = { text: result.message || `${action} done.`, error: false };
+  } catch (err) {
+    state.notice = { text: `${action} failed: ${err.message}`, error: true };
+  }
+  await refreshFleet();
+  await render();
 }
 
 // ----- Routing -------------------------------------------------------------
@@ -271,7 +296,13 @@ function automationHeader(o) {
       badge(o.run_state, o.run_state),
       launchdBadge(o.launchd),
       h("span", { class: "muted" }, "Last cycle ", timeEl(o.last_run)),
+      h("span", { class: "spacer" }),
+      pauseButton(o),
     ),
+    state.notice && h("div", {
+      class: `panel ${state.notice.error ? "error-text" : "muted"}`,
+      role: state.notice.error ? "alert" : "status",
+    }, state.notice.text),
     o.description && h("p", { class: "muted" }, o.description),
     h("div", { class: "stats" },
       STATUSES.map(([key, label]) =>
@@ -279,6 +310,22 @@ function automationHeader(o) {
       stat(money(today.cost_usd), `Spend today · ${today.claude_runs ?? 0} Claude runs · ${today.cycles ?? 0} cycles`),
     ),
   );
+}
+
+// Shows "Pause" or "Resume" depending on the current state; hidden when the
+// adapter doesn't offer the action.
+function pauseButton(o) {
+  const action = o.run_state === "paused" ? "resume" : "pause";
+  if (!(o.actions || []).includes(action)) return null;
+  const button = h("button", {
+    type: "button",
+    class: "button",
+    title: action === "pause"
+      ? "Stop new cycles from starting (a running cycle finishes first)"
+      : "Let scheduled cycles run again",
+    onClick: () => runAction(o.id, action, button),
+  }, action === "pause" ? "Pause" : "Resume");
+  return button;
 }
 
 // ----- Tickets tab ---------------------------------------------------------
@@ -534,7 +581,7 @@ async function poll() {
 $("drawer-close").addEventListener("click", closeDrawer);
 $("drawer-backdrop").addEventListener("click", closeDrawer);
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawer(); });
-window.addEventListener("hashchange", () => { closeDrawer(); render(); });
+window.addEventListener("hashchange", () => { state.notice = null; closeDrawer(); render(); });
 
 (async () => {
   await refreshFleet();
