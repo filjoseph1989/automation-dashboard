@@ -7,8 +7,9 @@ reads ``env`` (which holds secrets).
 Each PR is grouped the way ``auto-review.py status`` groups it (see
 ``classify`` in ``autoreview/report.py``), from its state entry, its newest
 draft and today's errors. That report also asks GitHub which PRs are still
-open; this adapter doesn't, so a PR counts as current while it had activity in
-the last ``ACTIVE_DAYS`` days.
+open; this adapter doesn't. Instead it reads ``not_waiting_since``, which every
+auto-review cycle sets in state.json on PRs that are merged, closed or no longer
+waiting on me. Those PRs get the ``closed`` status and don't count as current.
 
 Actions: ``pause``, ``resume`` and ``run`` come from ``ScriptAdapter``.
 ``review`` processes one PR now (``run.sh --pr OWNER/REPO#N --force``) in the
@@ -31,8 +32,8 @@ from dashboard.adapters.base import (
 from dashboard.adapters.script import ScriptAdapter, read_json
 
 # Same groups and order as GROUPS in ~/.auto-review/autoreview/report.py,
-# without "queued" and "closed", which need a GitHub search.
-STATUSES = ("needs_you", "error", "approved", "ready", "waiting_author", "waiting_checks", "seen")
+# without "queued", which needs a GitHub search.
+STATUSES = ("needs_you", "error", "approved", "ready", "waiting_author", "waiting_checks", "seen", "closed")
 ATTENTION_STATUSES = frozenset({"needs_you", "error", "ready"})
 
 # Thread verdicts that count as handled (SETTLED in autoreview/config.py).
@@ -41,7 +42,7 @@ SETTLED = frozenset({"addressed", "pushback_accepted"})
 # Used only if config.toml doesn't set max_rounds.
 DEFAULT_MAX_ROUNDS = 3
 
-ACTIVE_DAYS = 7
+CLOSED_NOTE = "merged, closed or no longer waiting on you"
 NOTE_LENGTH = 160
 
 # Drafts are named <owner>-<repo>-<number>-<sha8>-<unix time>.json.
@@ -176,7 +177,6 @@ class AutoReviewAdapter(ScriptAdapter):
         drafts = self._latest_drafts(repos)
         errors = self._todays_errors()
         max_rounds = config.get("max_rounds", DEFAULT_MAX_ROUNDS)
-        active_since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=ACTIVE_DAYS)
 
         items: list[JSON] = []
         for key in set(state) | set(drafts):
@@ -185,7 +185,11 @@ class AutoReviewAdapter(ScriptAdapter):
                 continue
             entry = state.get(key) or {}
             draft = drafts.get(key)
-            status, note = _classify(entry, draft, errors.get(key), max_rounds)
+            waiting = not entry.get("not_waiting_since")
+            if waiting:
+                status, note = _classify(entry, draft, errors.get(key), max_rounds)
+            else:
+                status, note = "closed", CLOSED_NOTE
             draft_time = draft[0] if draft else None
             last_activity = max(filter(None, (draft_time, _parse_utc(entry.get("last_run")))),
                                 default=None)
@@ -201,7 +205,7 @@ class AutoReviewAdapter(ScriptAdapter):
                 "mode": draft[1].get("mode") if draft else None,
                 "has_draft": draft is not None,
                 "last_run": last_activity.isoformat(timespec="seconds") if last_activity else None,
-                "current": last_activity is not None and last_activity >= active_since,
+                "current": waiting,
             })
         items.sort(key=lambda i: (STATUSES.index(i["status"]), i["repo"], -i["number"]))
         return items
