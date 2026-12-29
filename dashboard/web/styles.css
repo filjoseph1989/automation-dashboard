@@ -299,3 +299,8 @@ td.nowrap { white-space: nowrap; }
   .sidebar { width: auto; border-right: 0; border-bottom: 1px solid var(--border); }
   .main { padding: 16px; }
 }
+
+/* auto-weekly-focus: the Slack text to copy */
+.focus-text { white-space: pre-wrap; background: var(--bg, #f6f7f9); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px; margin: 8px 0 0; font-size: 13px; line-height: 1.6; user-select: all; }
+.focus-week { border-top: 1px solid var(--border); padding: 8px 0; }
+.focus-week summary { cursor: pointer; }

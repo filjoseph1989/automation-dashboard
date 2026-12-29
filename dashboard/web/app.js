@@ -74,6 +74,23 @@ const PROFILES = [
     currentLabel: null,
     notCurrentTitle: "",
   },
+  {
+    kind: "slack_text",
+    nouns: "weekly texts",
+    tab: "Slack Text", // adapters send their own label as tab_label
+    searchHint: "",
+    // Its own view (a copy box per week) instead of the filterable table.
+    view: focusView,
+    table: null,
+    drawer: focusDrawer,
+    statuses: [
+      ["latest", "This Week", "green"],
+      ["older", "Earlier Weeks", "grey"],
+    ],
+    attention: [],
+    currentLabel: null,
+    notCurrentTitle: "",
+  },
 ];
 
 // Every summary and overview has `counts` keyed by its statuses, so the
@@ -167,22 +184,23 @@ function money(value) {
   return typeof value === "number" ? `$${value.toFixed(2)}` : "—";
 }
 
-function launchdText(launchd) {
+// `schedule` is the adapter's own wording, for calendar jobs that have no run interval.
+function launchdText(launchd, schedule) {
   if (!launchd) return "no schedule";
   if (launchd.error) return `launchd error: ${launchd.error}`;
   if (!launchd.loaded) return "not loaded";
   const every = launchd.run_interval_seconds
     ? ` · every ${Math.round(launchd.run_interval_seconds / 60)} min`
-    : "";
+    : schedule ? ` · ${schedule}` : "";
   return `loaded${every}`;
 }
 
-function launchdBadge(launchd) {
+function launchdBadge(launchd, schedule) {
   const ok = launchd && launchd.loaded && !launchd.error;
   const title = launchd && launchd.loaded
     ? `state: ${launchd.state ?? "?"} · runs: ${launchd.runs ?? "?"} · last exit: ${launchd.last_exit_code ?? "?"}`
     : "";
-  const el = badge(`launchd: ${launchdText(launchd)}`, ok ? "green" : "amber");
+  const el = badge(`launchd: ${launchdText(launchd, schedule)}`, ok ? "green" : "amber");
   el.title = title;
   return el;
 }
@@ -372,9 +390,9 @@ function fleetCard(a) {
       ? h("div", { class: "error-text" }, a.error)
       : h("dl", { class: "card-meta" },
           h("dt", {}, "Status"), h("dd", {}, badge(a.run_state, a.run_state), " ", a.mode && badge(a.mode, a.mode)),
-          h("dt", {}, "Schedule"), h("dd", {}, launchdText(a.launchd)),
+          h("dt", {}, "Schedule"), h("dd", {}, launchdText(a.launchd, a.schedule)),
           h("dt", {}, "Last run"), h("dd", {}, timeEl(a.last_run)),
-          h("dt", {}, profile.tab), h("dd", {}, countText),
+          h("dt", {}, a.tab_label || profile.tab), h("dd", {}, countText),
           h("dt", {}, "Attention"), h("dd", { class: a.attention_needed ? "error-text" : "" }, a.attention_needed ?? 0),
           h("dt", {}, "Spend today"), h("dd", {}, money(a.today_cost_usd)),
         ),
@@ -391,7 +409,7 @@ async function renderAutomation(route, token) {
   const profile = profileFor(overview);
 
   const tabs = h("nav", { class: "tabs" },
-    [["tickets", profile.tab], ["logs", "Logs"], ["config", "Config"]].map(([tab, label]) =>
+    [["tickets", overview.tab_label || profile.tab], ["logs", "Logs"], ["config", "Config"]].map(([tab, label]) =>
       h("a", { class: `tab${route.tab === tab ? " active" : ""}`, href: automationHref(route.id, tab) }, label)),
   );
 
@@ -400,6 +418,7 @@ async function renderAutomation(route, token) {
 
   if (route.tab === "logs") await renderLogsTab(route.id, content, token);
   else if (route.tab === "config") renderConfigTab(overview, content);
+  else if (profile.view) profile.view(overview, profile, content);
   else renderItemsTab(overview, profile, content);
 }
 
@@ -415,7 +434,7 @@ function automationHeader(o) {
       h("h1", {}, o.name),
       o.mode && badge(o.mode, o.mode),
       badge(o.run_state, o.run_state),
-      launchdBadge(o.launchd),
+      launchdBadge(o.launchd, o.schedule),
       h("span", { class: "muted" }, "Last cycle ", timeEl(o.last_run)),
       h("span", { class: "spacer" }),
       runButton(o),
@@ -789,6 +808,61 @@ function watchTable(overview, profile, rows) {
       );
     })),
   );
+}
+
+// auto-weekly-focus and auto-friday-accomplishment: the Slack text per week, newest first, each with a Copy
+// button. Polling re-renders every few seconds, so "Copied" is kept in `state`.
+function focusView(overview, profile, container) {
+  const items = overview.items || [];
+  if (!items.length) {
+    container.replaceChildren(...[sourceErrors(overview),
+      h("div", { class: "panel empty" }, `Nothing yet. It runs on a schedule (${overview.schedule || "see Config"}), or click Run Cycle Now.`)].filter(Boolean));
+    return;
+  }
+  const [latest, ...older] = items;
+  container.replaceChildren(...[
+    sourceErrors(overview),
+    h("div", { class: "panel" },
+      h("div", { class: "toolbar" },
+        h("h2", {}, latest.key),
+        statusBadge(profile, latest.status),
+        h("span", { class: "muted" }, latest.note, " · ", timeEl(latest.last_run)),
+        h("span", { class: "spacer" }),
+        copyButton(latest),
+      ),
+      h("pre", { class: "focus-text" }, latest.text || "(no tickets)"),
+    ),
+    older.length && h("div", { class: "panel" },
+      h("h2", {}, "Earlier weeks"),
+      older.map((item) => h("details", { class: "focus-week" },
+        h("summary", {}, `${item.key} · ${item.note} `, timeEl(item.last_run)),
+        h("div", { class: "toolbar" }, h("span", { class: "spacer" }), copyButton(item)),
+        h("pre", { class: "focus-text" }, item.text || "(no tickets)"),
+      ))),
+  ].filter(Boolean));
+}
+
+function copyButton(item) {
+  const copied = state.copied && state.copied.id === item.id && Date.now() < state.copied.until;
+  return h("button", {
+    type: "button",
+    class: "button",
+    title: "Copy for Slack",
+    onClick: async (e) => {
+      const button = e.currentTarget;
+      try {
+        await navigator.clipboard.writeText(item.text || "");
+        state.copied = { id: item.id, until: Date.now() + 3000 };
+        button.textContent = "Copied ✓";
+      } catch {
+        button.textContent = "Copy failed: select the text";
+      }
+    },
+  }, copied ? "Copied ✓" : "Copy");
+}
+
+function focusDrawer(overview, profile, item) {
+  return [h("pre", { class: "focus-text" }, item.text || "(no tickets)")];
 }
 
 // ----- Item drawer ---------------------------------------------------------
