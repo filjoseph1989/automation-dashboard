@@ -10,9 +10,11 @@ subclass of ``AutomationAdapter``, add it to ``ADAPTERS``, then add an
 
 from __future__ import annotations
 
+from dashboard.adapters.auto_friday_accomplishment import AutoFridayAccomplishmentAdapter
 from dashboard.adapters.auto_plan import AutoPlanAdapter
 from dashboard.adapters.auto_review import AutoReviewAdapter
 from dashboard.adapters.auto_status import AutoStatusAdapter
+from dashboard.adapters.auto_weekly_focus import AutoWeeklyFocusAdapter
 from dashboard.adapters.base import AutomationAdapter
 from dashboard.config import ConfigError, DashboardConfig
 
@@ -20,6 +22,8 @@ ADAPTERS: dict[str, type[AutomationAdapter]] = {
     "auto_plan": AutoPlanAdapter,
     "auto_review": AutoReviewAdapter,
     "auto_status": AutoStatusAdapter,
+    "auto_weekly_focus": AutoWeeklyFocusAdapter,
+    "auto_friday_accomplishment": AutoFridayAccomplishmentAdapter,
 }
 
 
