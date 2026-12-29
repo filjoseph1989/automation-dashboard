@@ -55,7 +55,12 @@ code, pre, .mono { font-family: var(--mono); font-size: 12px; }
 
 .layout { display: flex; min-height: 100vh; }
 
+/* Stays in view while the main content scrolls. */
 .sidebar {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  overflow-y: auto;
   width: 220px;
   flex-shrink: 0;
   padding: 16px 12px;
@@ -296,7 +301,7 @@ td.nowrap { white-space: nowrap; }
 
 @media (max-width: 760px) {
   .layout { flex-direction: column; }
-  .sidebar { width: auto; border-right: 0; border-bottom: 1px solid var(--border); }
+  .sidebar { position: static; height: auto; width: auto; border-right: 0; border-bottom: 1px solid var(--border); }
   .main { padding: 16px; }
 }
 
