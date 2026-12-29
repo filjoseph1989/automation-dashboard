@@ -36,5 +36,25 @@ entrypoint = "/Users/fil/.auto-status/run.sh"
 launchd_label = "com.fil.auto-status"
 enabled = true
 
+[[automations]]
+id = "auto-weekly-focus"
+name = "Auto-Weekly-Focus (Slack)"
+description = "Every Monday, lists my sprint tickets (or my To Do tickets when the sprint is all Released) as KEY SUMMARY lines, ready to copy into Slack. Read-only, no Claude."
+adapter = "auto_weekly_focus"
+home = "/Users/fil/.auto-weekly-focus"
+entrypoint = "/Users/fil/.auto-weekly-focus/run.sh"
+launchd_label = "com.fil.auto-weekly-focus"
+enabled = true
+
+[[automations]]
+id = "auto-friday-accomplishment"
+name = "Auto-Friday-Report (Slack)"
+description = "Every Friday, lists my open-sprint tickets and where they stand, ready to copy into Slack. Also saved to value-chain-project/docs/reports/. Read-only, no Claude."
+adapter = "auto_friday_accomplishment"
+home = "/Users/fil/.auto-friday-accomplishment"
+entrypoint = "/Users/fil/.auto-friday-accomplishment/run.sh"
+launchd_label = "com.fil.auto-friday-accomplishment"
+enabled = true
+
 # To add another automation: write an adapter in dashboard/adapters/,
 # register it in dashboard/adapters/__init__.py, then add an entry here.
